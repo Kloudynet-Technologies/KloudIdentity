@@ -2,6 +2,7 @@ using System.Security.Authentication;
 using System.Text;
 using KN.KI.LogAggregator.Library.Abstractions;
 using KN.KloudIdentity.Mapper.Common.Encryption;
+using KN.KloudIdentity.Mapper.Common.Exceptions;
 using KN.KloudIdentity.Mapper.Domain;
 using KN.KloudIdentity.Mapper.Domain.Application;
 using KN.KloudIdentity.Mapper.Domain.Authentication;
@@ -22,6 +23,7 @@ public class ASNBKioskIntegration : RESTIntegrationV4
     private readonly AppSettings _appSettings;
     private const string TokenAuthPath = "/TokenAuth/Authenticate";
     private const string SchemaUrnPrefix = "urn:kn:ki:schema:";
+    private const string KioskLoginField = "login";
 
     public ASNBKioskIntegration(
         IAuthContext authContext,
@@ -132,6 +134,93 @@ public class ASNBKioskIntegration : RESTIntegrationV4
     }
 
     /// <summary>
+    /// The Kiosk API has no "get one user" endpoint: the configured GET step returns every user
+    /// (<c>result.kmsUserList</c>). The user is found by matching <c>login</c> to the identifier,
+    /// ignoring case; no match throws <see cref="NotFoundException"/>.
+    /// </summary>
+    public override async Task<Core2EnterpriseUser> GetAsync(
+        string identifier,
+        AppConfig appConfig,
+        ActionStep actionStep,
+        string correlationId,
+        CancellationToken cancellationToken = default)
+    {
+        if (actionStep == null)
+            throw new ArgumentNullException(nameof(actionStep));
+
+        if (string.IsNullOrWhiteSpace(actionStep.EndPoint))
+            throw new ArgumentException("ActionStep endpoint must be provided for GET operation.");
+
+        if (string.IsNullOrWhiteSpace(identifier))
+            throw new ArgumentException("Identifier must be provided for GET operation.", nameof(identifier));
+
+        var client = await CreateHttpClientAsync(appConfig, SCIMDirections.Outbound, cancellationToken);
+        var response = await client.GetAsync(actionStep.EndPoint, cancellationToken);
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            Log.Error(
+                "[ASNBKioskIntegration] GET all users failed. AppId: {AppId}, CorrelationID: {CorrelationID}, StatusCode: {StatusCode}, Response: {ResponseBody}",
+                appConfig.AppId, correlationId, response.StatusCode, content);
+
+            throw new HttpRequestException($"GET user failed: {response.StatusCode} - {content}");
+        }
+
+        JObject responseJson;
+        try
+        {
+            responseJson = JObject.Parse(content);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException(
+                $"ASNB Kiosk GET all users response was not valid JSON for app {appConfig.AppId}.", ex);
+        }
+
+        if (responseJson["success"]?.Value<bool>() == false)
+        {
+            throw new HttpRequestException(
+                $"GET user failed: ASNB Kiosk reported an error for app {appConfig.AppId}: {responseJson["error"]}");
+        }
+
+        if (responseJson["result"]?["kmsUserList"] is not JArray users)
+        {
+            throw new InvalidOperationException(
+                $"ASNB Kiosk GET all users response has no result.kmsUserList for app {appConfig.AppId}.");
+        }
+
+        var matches = users
+            .OfType<JObject>()
+            .Where(u => string.Equals(u["login"]?.ToString(), identifier, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (matches.Count == 0)
+        {
+            Log.Information(
+                "[ASNBKioskIntegration] User {Identifier} not found in {Count} Kiosk users. AppId: {AppId}, CorrelationID: {CorrelationID}",
+                identifier, users.Count, appConfig.AppId, correlationId);
+
+            throw new NotFoundException($"User not found with identifier: {identifier}");
+        }
+
+        if (matches.Count > 1)
+        {
+            Log.Warning(
+                "[ASNBKioskIntegration] {Count} Kiosk users share login {Identifier}; using the first. AppId: {AppId}, CorrelationID: {CorrelationID}",
+                matches.Count, identifier, appConfig.AppId, correlationId);
+        }
+
+        var login = matches[0]["login"]!.ToString();
+
+        return new Core2EnterpriseUser
+        {
+            Identifier = login,
+            UserName = login
+        };
+    }
+
+    /// <summary>
     /// Builds the payload via the standard mapping pipeline, then applies the Kiosk-specific
     /// active/status inversion (see <see cref="ApplyKioskStatus"/>).
     /// </summary>
@@ -144,8 +233,31 @@ public class ASNBKioskIntegration : RESTIntegrationV4
         JObject jPayload = payload as JObject ?? JObject.FromObject(payload);
 
         ApplyKioskStatus(jPayload, schema, resource);
+        ApplyKioskLogin(jPayload, resource);
 
         return jPayload;
+    }
+
+    /// <summary>
+    /// A PATCH only carries the attributes that changed, so on an update <c>userName</c> is usually empty
+    /// and the mapped <c>login</c> comes out missing. The Kiosk identifier is the login (set at create),
+    /// so it is used as the login when the payload has none.
+    /// A create always has a <c>userName</c>, so it is never touched here (its Identifier is a placeholder).
+    /// </summary>
+    private static void ApplyKioskLogin(JObject jPayload, Core2EnterpriseUser resource)
+    {
+        if (!string.IsNullOrWhiteSpace(resource.UserName) || string.IsNullOrWhiteSpace(resource.Identifier))
+            return;
+
+        var existing = jPayload.Property(KioskLoginField, StringComparison.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(existing?.Value?.ToString()))
+            return;
+
+        jPayload[existing?.Name ?? KioskLoginField] = resource.Identifier;
+
+        Log.Information(
+            "[ASNBKioskIntegration] No login in the payload; using Identifier '{Login}' as login.",
+            resource.Identifier);
     }
 
     /// <summary>

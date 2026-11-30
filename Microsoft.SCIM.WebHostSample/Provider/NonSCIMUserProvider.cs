@@ -9,7 +9,10 @@ using System.Linq.Expressions;
 using System.Net;
 using System.Threading.Tasks;
 using System.Web.Http;
+using KN.KloudIdentity.Mapper.Common.Exceptions;
+using KN.KloudIdentity.Mapper.Domain;
 using KN.KloudIdentity.Mapper.MapperCore;
+using Microsoft.Extensions.Options;
 using Microsoft.SCIM.WebHostSample.Provider;
 
 namespace Microsoft.SCIM.WebHostSample;
@@ -24,13 +27,15 @@ public class NonSCIMUserProvider : ProviderBase
     private readonly IReplaceResourceV2 _replaceUser;
     private readonly IUpdateResourceV2 _updateUser;
     private readonly IGetResourceV2 _getUser;
+    private readonly IOptionsSnapshot<AppSettings> _appSettings;
 
     public NonSCIMUserProvider(
         ICreateResourceV2 createUser,
         IDeleteResourceV2 deleteUser,
         IReplaceResourceV2 replaceUser,
         IUpdateResourceV2 updateUser,
-        IGetResourceV2 getUser
+        IGetResourceV2 getUser,
+        IOptionsSnapshot<AppSettings> appSettings
     )
     {
         _createUser = createUser;
@@ -38,6 +43,67 @@ public class NonSCIMUserProvider : ProviderBase
         _replaceUser = replaceUser;
         _updateUser = updateUser;
         _getUser = getUser;
+        _appSettings = appSettings;
+    }
+
+    /// <summary>
+    /// Answers Entra's "does this user exist?" filter query (<c>GET /Users?filter=userName eq "x"</c>).
+    /// Only apps mapped to <see cref="ASNBKioskIntegration"/> are looked up in the target system;
+    /// every other app keeps the stub behaviour of <see cref="QueryAsync(IQueryParameters, string)"/>.
+    /// </summary>
+    public async Task<Resource[]> QueryAsync(
+        IQueryParameters parameters,
+        string correlationIdentifier,
+        string appId
+    )
+    {
+        Resource[] results = await QueryAsync(parameters, correlationIdentifier);
+
+        if (!IsKioskApp(appId) || !TryGetLookupValue(parameters, out string identifier))
+        {
+            return results;
+        }
+
+        try
+        {
+            var user = await _getUser.GetAsync(identifier, appId, correlationIdentifier);
+            return new Resource[] { user };
+        }
+        catch (NotFoundException)
+        {
+            return Array.Empty<Resource>();
+        }
+    }
+
+    private bool IsKioskApp(string appId) =>
+        !string.IsNullOrWhiteSpace(appId)
+        && _appSettings.Value.IntegrationMappings.AppIdToIntegration.TryGetValue(appId, out var integration)
+        && string.Equals(integration, nameof(ASNBKioskIntegration), StringComparison.Ordinal);
+
+    // Only a single "userName eq" filter is resolved: the Kiosk identifier is the login, which is what
+    // userName holds. An "externalId eq" filter carries Entra's object id, which Kiosk does not store,
+    // so it is never looked up. Anything else is not looked up either.
+    private static bool TryGetLookupValue(IQueryParameters parameters, out string value)
+    {
+        value = null;
+
+        if (parameters.AlternateFilters is not { Count: 1 })
+        {
+            return false;
+        }
+
+        IFilter filter = parameters.AlternateFilters.Single();
+
+        if (!string.Equals(filter.AttributePath, AttributeNames.UserName, StringComparison.OrdinalIgnoreCase)
+            || filter.FilterOperator != ComparisonOperator.Equals
+            || filter.AdditionalFilter != null
+            || string.IsNullOrWhiteSpace(filter.ComparisonValue))
+        {
+            return false;
+        }
+
+        value = filter.ComparisonValue;
+        return true;
     }
 
     /// <summary>

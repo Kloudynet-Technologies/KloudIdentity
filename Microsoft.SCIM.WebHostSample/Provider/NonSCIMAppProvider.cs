@@ -3,6 +3,7 @@
 //------------------------------------------------------------
 
 using System;
+using System.Net.Http;
 using System.Threading.Tasks;
 
 namespace Microsoft.SCIM.WebHostSample;
@@ -15,13 +16,34 @@ public class NonSCIMAppProvider : ProviderBase
     private readonly ProviderBase _groupProvider;
     private readonly ProviderBase _userProvider;
 
+    private readonly NonSCIMUserProvider _nonSCIMUserProvider;
+
     public NonSCIMAppProvider(
         NonSCIMUserProvider nonSCIMUserProvider,
         NonSCIMGroupProvider nonSCIMGroupProvider
     )
     {
         _userProvider = nonSCIMUserProvider;
+        _nonSCIMUserProvider = nonSCIMUserProvider;
         _groupProvider = nonSCIMGroupProvider;
+    }
+
+    /// <summary>
+    /// Passes the app id (set on the request options by the controller) to the user query, so the
+    /// provider can look the user up in the target system. Group queries are unchanged.
+    /// </summary>
+    public override Task<Resource[]> QueryAsync(IRequest<IQueryParameters> request)
+    {
+        if (
+            request?.Payload?.SchemaIdentifier == SchemaIdentifiers.Core2EnterpriseUser
+            && !string.IsNullOrWhiteSpace(request.CorrelationIdentifier)
+            && request.Request.Options.TryGetValue(new HttpRequestOptionsKey<string>("appId"), out var appId)
+        )
+        {
+            return _nonSCIMUserProvider.QueryAsync(request.Payload, request.CorrelationIdentifier, appId);
+        }
+
+        return base.QueryAsync(request);
     }
 
     /// <summary>
