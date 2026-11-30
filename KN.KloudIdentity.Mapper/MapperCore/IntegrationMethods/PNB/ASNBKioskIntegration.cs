@@ -22,6 +22,7 @@ public class ASNBKioskIntegration : RESTIntegrationV4
     private readonly AppSettings _appSettings;
     private const string TokenAuthPath = "/TokenAuth/Authenticate";
     private const string SchemaUrnPrefix = "urn:kn:ki:schema:";
+    private const int MaxLoggedBodyLength = 500;
 
     public ASNBKioskIntegration(
         IAuthContext authContext,
@@ -202,7 +203,7 @@ public class ASNBKioskIntegration : RESTIntegrationV4
             throw new ArgumentException($"Identifier is null or empty. AppId: {appConfig.AppId}", nameof(identifier));
 
         if (string.IsNullOrWhiteSpace(actionStep.EndPoint))
-            throw new ArgumentException("ActionStep endpoint must be provided for GET operation.");
+            throw new ArgumentException("ActionStep endpoint must be provided for GET operation.", nameof(actionStep));
 
         var client = await CreateHttpClientAsync(appConfig, SCIMDirections.Outbound, cancellationToken);
         using var response = await client.GetAsync(actionStep.EndPoint, cancellationToken);
@@ -212,8 +213,10 @@ public class ASNBKioskIntegration : RESTIntegrationV4
         {
             Log.Error(
                 "[ASNBKioskIntegration] GetAllUsers failed. Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}, StatusCode: {StatusCode}, Response: {ResponseBody}",
-                identifier, appConfig.AppId, correlationId, response.StatusCode, body);
-            throw new HttpRequestException($"GET user failed: {response.StatusCode} - {body}");
+                identifier, appConfig.AppId, correlationId, response.StatusCode,
+                body.Length <= MaxLoggedBodyLength ? body : body[..MaxLoggedBodyLength] + "...(truncated)");
+            // The body is left out of the exception: this endpoint returns the whole user list.
+            throw new HttpRequestException($"GET user failed: {response.StatusCode}");
         }
 
         JObject json;
@@ -227,7 +230,8 @@ public class ASNBKioskIntegration : RESTIntegrationV4
                 $"Kiosk GetAllUsers response was not valid JSON for app {appConfig.AppId}.", ex);
         }
 
-        if (json["result"]?["kmsUserList"] is not JArray users)
+        // "result" is a JSON null (not a C# null) in Kiosk error replies, so it must be tested as an object.
+        if ((json["result"] as JObject)?["kmsUserList"] is not JArray users)
             throw new InvalidOperationException(
                 $"Kiosk GetAllUsers response has no result.kmsUserList for app {appConfig.AppId}.");
 
