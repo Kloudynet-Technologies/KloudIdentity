@@ -22,6 +22,7 @@ public class ASNBKioskIntegration : RESTIntegrationV4
     private readonly AppSettings _appSettings;
     private const string TokenAuthPath = "/TokenAuth/Authenticate";
     private const string SchemaUrnPrefix = "urn:kn:ki:schema:";
+    private const int MaxLoggedBodyLength = 500;
 
     public ASNBKioskIntegration(
         IAuthContext authContext,
@@ -183,6 +184,74 @@ public class ASNBKioskIntegration : RESTIntegrationV4
         Log.Information(
             "[ASNBKioskIntegration] Mapped Active={Active} (from '{Field}') to '{StatusField}'={Status} for resource {ResourceId}.",
             resource.Active, activeField, statusField, kioskStatus, resource.Identifier);
+    }
+
+    /// <summary>
+    /// The Kiosk API has no get-by-id endpoint, only GetAllUsers. The configured GET endpoint is called and the
+    /// user whose <c>login</c> equals the SCIM identifier is picked from <c>result.kmsUserList</c>.
+    /// </summary>
+    public override async Task<Core2EnterpriseUser> GetAsync(
+        string identifier,
+        AppConfig appConfig,
+        ActionStep actionStep,
+        string correlationId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(actionStep);
+
+        if (string.IsNullOrWhiteSpace(identifier))
+            throw new ArgumentException($"Identifier is null or empty. AppId: {appConfig.AppId}", nameof(identifier));
+
+        if (string.IsNullOrWhiteSpace(actionStep.EndPoint))
+            throw new ArgumentException("ActionStep endpoint must be provided for GET operation.", nameof(actionStep));
+
+        var client = await CreateHttpClientAsync(appConfig, SCIMDirections.Outbound, cancellationToken);
+        using var response = await client.GetAsync(actionStep.EndPoint, cancellationToken);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            Log.Error(
+                "[ASNBKioskIntegration] GetAllUsers failed. Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}, StatusCode: {StatusCode}, Response: {ResponseBody}",
+                identifier, appConfig.AppId, correlationId, response.StatusCode,
+                body.Length <= MaxLoggedBodyLength ? body : body[..MaxLoggedBodyLength] + "...(truncated)");
+            // The body is left out of the exception: this endpoint returns the whole user list.
+            throw new HttpRequestException($"GET user failed: {response.StatusCode}");
+        }
+
+        JObject json;
+        try
+        {
+            json = JObject.Parse(body);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException(
+                $"Kiosk GetAllUsers response was not valid JSON for app {appConfig.AppId}.", ex);
+        }
+
+        // "result" is a JSON null (not a C# null) in Kiosk error replies, so it must be tested as an object.
+        if ((json["result"] as JObject)?["kmsUserList"] is not JArray users)
+            throw new InvalidOperationException(
+                $"Kiosk GetAllUsers response has no result.kmsUserList for app {appConfig.AppId}.");
+
+        var match = users.OfType<JObject>().FirstOrDefault(u =>
+            string.Equals(u["login"]?.ToString()?.Trim(), identifier.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        if (match == null)
+        {
+            Log.Information(
+                "[ASNBKioskIntegration] No Kiosk user with login {Identifier} among {Count} users. AppId: {AppId}, CorrelationID: {CorrelationID}",
+                identifier, users.Count, appConfig.AppId, correlationId);
+            throw new Common.Exceptions.NotFoundException($"User not found with identifier: {identifier}");
+        }
+
+        var login = match["login"]!.ToString();
+        return new Core2EnterpriseUser
+        {
+            Identifier = identifier,
+            UserName = login
+        };
     }
 
     private static string BuildAuthUrl(string getEndpoint)
