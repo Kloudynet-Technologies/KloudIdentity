@@ -374,6 +374,165 @@ public class ASNBKioskIntegrationTests
         Assert.Contains("EncryptedData.IV is required", ex.Message);
     }
 
+    // ---- GetAsync: GetAllUsers + pick by login ----
+
+    private const string UsersJson = """
+        {"result":{"kmsUserList":[
+          {"name":"Administrator","login":"admin","staffNo":"99999"},
+          {"name":"KIOSK Uat User 16","login":"asnb.kioskuatuser16","staffNo":"04785"}
+        ],"responseCode":0,"msg":"SUCCESS"},"success":true,"error":null,"__abp":true}
+        """;
+
+    // The token POST gets a valid token; the GetAllUsers GET gets the supplied reply.
+    private ASNBKioskIntegration CreateGetSut(HttpResponseMessage getResponse, Action<HttpRequestMessage>? captureGet = null)
+    {
+        var (encryptedPassword, _) = EncryptTestPassword();
+        _mockSecretManager.Setup(x => x.GetSecretAsync(TestSecretRef)).ReturnsAsync(encryptedPassword);
+
+        var handler = new Mock<HttpMessageHandler>();
+        handler
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync((HttpRequestMessage req, CancellationToken _) =>
+            {
+                if (req.Method == HttpMethod.Post) return AsnbSuccessResponse();
+                captureGet?.Invoke(req);
+                return getResponse;
+            });
+
+        var factory = new Mock<IHttpClientFactory>();
+        // A fresh client per call, like the real factory: the auth step disposes the one it gets.
+        factory.Setup(x => x.CreateClient(It.IsAny<string>()))
+            .Returns(() => new HttpClient(handler.Object, disposeHandler: false));
+
+        var options = new Mock<IOptions<AppSettings>>();
+        options.Setup(x => x.Value).Returns(new AppSettings { EncryptionKey = TestEncryptionKey });
+
+        return new ASNBKioskIntegration(
+            _mockAuthContext.Object, factory.Object, _mockConfiguration.Object,
+            _mockLogger.Object, options.Object, _mockSecretManager.Object);
+    }
+
+    private static HttpResponseMessage Reply(string body, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(body) };
+
+    private static ActionStep GetStep(string? endpoint = TestGetEndpoint) =>
+        new() { StepOrder = 1, HttpVerb = HttpVerbs.GET, EndPoint = endpoint! };
+
+    [Fact]
+    public async Task GetAsync_ReturnsTheUserWhoseLoginMatches()
+    {
+        string? calledUrl = null;
+        var sut = CreateGetSut(Reply(UsersJson), req => calledUrl = req.RequestUri?.ToString());
+
+        var user = await sut.GetAsync("asnb.kioskuatuser16", BuildValidAppConfig(), GetStep(), "corr-1");
+
+        Assert.Equal("asnb.kioskuatuser16", user.Identifier);
+        Assert.Equal("asnb.kioskuatuser16", user.UserName);
+        Assert.Equal(TestGetEndpoint, calledUrl);
+    }
+
+    [Theory]
+    [InlineData("ASNB.KioskUatUser16")]
+    [InlineData("  asnb.kioskuatuser16  ")]
+    public async Task GetAsync_MatchIgnoresCaseAndSurroundingWhitespace(string identifier)
+    {
+        var sut = CreateGetSut(Reply(UsersJson));
+
+        var user = await sut.GetAsync(identifier, BuildValidAppConfig(), GetStep(), "corr-1");
+
+        // UserName comes from the Kiosk record; the Identifier is echoed back as given.
+        Assert.Equal("asnb.kioskuatuser16", user.UserName);
+        Assert.Equal(identifier, user.Identifier);
+    }
+
+    [Fact]
+    public async Task GetAsync_Throws_NotFound_WhenNoUserHasThatLogin()
+    {
+        var sut = CreateGetSut(Reply(UsersJson));
+
+        var ex = await Assert.ThrowsAsync<Mapper.Common.Exceptions.NotFoundException>(
+            () => sut.GetAsync("nobody", BuildValidAppConfig(), GetStep(), "corr-1"));
+        Assert.Contains("nobody", ex.Message);
+    }
+
+    [Fact]
+    public async Task GetAsync_Throws_NotFound_WhenUserListIsEmpty()
+    {
+        var sut = CreateGetSut(Reply("""{"result":{"kmsUserList":[]},"success":true}"""));
+
+        await Assert.ThrowsAsync<Mapper.Common.Exceptions.NotFoundException>(
+            () => sut.GetAsync("admin", BuildValidAppConfig(), GetStep(), "corr-1"));
+    }
+
+    [Fact]
+    public async Task GetAsync_Throws_WhenResponseIsNotJson()
+    {
+        var sut = CreateGetSut(Reply("<html>gateway error</html>"));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => sut.GetAsync("admin", BuildValidAppConfig(), GetStep(), "corr-1"));
+        Assert.Contains("not valid JSON", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("""{"result":null,"success":false}""")]
+    [InlineData("""{"result":{"responseCode":0},"success":true}""")]
+    [InlineData("""{"result":{"kmsUserList":{"login":"admin"}},"success":true}""")]
+    public async Task GetAsync_Throws_WhenKmsUserListIsMissingOrNotAnArray(string body)
+    {
+        var sut = CreateGetSut(Reply(body));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => sut.GetAsync("admin", BuildValidAppConfig(), GetStep(), "corr-1"));
+        Assert.Contains("kmsUserList", ex.Message);
+    }
+
+    [Fact]
+    public async Task GetAsync_Throws_HttpRequestException_WithoutBody_WhenStatusIsNotSuccess()
+    {
+        var sut = CreateGetSut(Reply("""{"secret":"do-not-leak"}""", HttpStatusCode.InternalServerError));
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(
+            () => sut.GetAsync("admin", BuildValidAppConfig(), GetStep(), "corr-1"));
+        Assert.Contains("InternalServerError", ex.Message);
+        Assert.DoesNotContain("do-not-leak", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GetAsync_Throws_WhenIdentifierIsBlank(string? identifier)
+    {
+        var sut = CreateGetSut(Reply(UsersJson));
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(
+            () => sut.GetAsync(identifier!, BuildValidAppConfig(), GetStep(), "corr-1"));
+        Assert.Equal("identifier", ex.ParamName);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task GetAsync_Throws_WhenEndpointIsMissing(string? endpoint)
+    {
+        var sut = CreateGetSut(Reply(UsersJson));
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(
+            () => sut.GetAsync("admin", BuildValidAppConfig(), GetStep(endpoint), "corr-1"));
+        Assert.Equal("actionStep", ex.ParamName);
+    }
+
+    [Fact]
+    public async Task GetAsync_Throws_WhenActionStepIsNull()
+    {
+        var sut = CreateGetSut(Reply(UsersJson));
+
+        await Assert.ThrowsAsync<ArgumentNullException>(
+            () => sut.GetAsync("admin", BuildValidAppConfig(), null!, "corr-1"));
+    }
+
     // Auth endpoint returns non-2xx — must throw AuthenticationException with status code and body
     [Fact]
     public async Task GetAuthenticationAsync_Throws_WhenAuthEndpointReturnsNonSuccess()
