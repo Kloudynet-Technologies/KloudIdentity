@@ -11,6 +11,7 @@ using KN.KloudIdentity.Mapper.Infrastructure.ExternalAPICalls.Abstractions;
 using KN.KloudIdentity.Mapper.MapperCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
+using Microsoft.SCIM;
 using Moq;
 using Moq.Protected;
 using Newtonsoft.Json.Linq;
@@ -531,6 +532,129 @@ public class ASNBKioskIntegrationTests
 
         await Assert.ThrowsAsync<ArgumentNullException>(
             () => sut.GetAsync("admin", BuildValidAppConfig(), null!, "corr-1"));
+    }
+
+    // ---- UpdateAsync: groupID 0 -> null for a suspended user ----
+
+    private const string TestUpdateEndpoint = "https://kiosk-dev.myasnb.com.my/ASNBAPI4/api/services/app/KMSUser/UpdateKMSUser";
+
+    // The token POST gets a valid token; the update request's body and verb are captured.
+    private ASNBKioskIntegration CreateUpdateSut(Action<HttpMethod, string> captureUpdate, HttpResponseMessage? updateResponse = null)
+    {
+        var (encryptedPassword, _) = EncryptTestPassword();
+        _mockSecretManager.Setup(x => x.GetSecretAsync(TestSecretRef)).ReturnsAsync(encryptedPassword);
+
+        var handler = new Mock<HttpMessageHandler>();
+        handler
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync((HttpRequestMessage req, CancellationToken _) =>
+            {
+                if (req.Method == HttpMethod.Post) return AsnbSuccessResponse();
+                captureUpdate(req.Method, req.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+                return updateResponse ?? Reply("""{"result":{},"success":true,"error":null,"__abp":true}""");
+            });
+
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(x => x.CreateClient(It.IsAny<string>()))
+            .Returns(() => new HttpClient(handler.Object, disposeHandler: false));
+
+        var options = new Mock<IOptions<AppSettings>>();
+        options.Setup(x => x.Value).Returns(new AppSettings { EncryptionKey = TestEncryptionKey });
+
+        return new ASNBKioskIntegration(
+            _mockAuthContext.Object, factory.Object, _mockConfiguration.Object,
+            _mockLogger.Object, options.Object, _mockSecretManager.Object);
+    }
+
+    private static ActionStep UpdateStep() =>
+        new() { StepOrder = 1, HttpVerb = HttpVerbs.PUT, EndPoint = TestUpdateEndpoint };
+
+    private static JObject UserPayload(int status, int groupId) => new()
+    {
+        ["login"] = "uat.kioskuser5",
+        ["email"] = "uat.kioskuser5@kloudynet.com",
+        ["name"] = "UAT Kiosk User 5",
+        ["tel"] = "114579013",
+        ["groupID"] = groupId,
+        ["status"] = status
+    };
+
+    private async Task<JObject> SendUpdateAsync(JObject payload)
+    {
+        string? body = null;
+        var sut = CreateUpdateSut((_, b) => body = b);
+
+        await sut.UpdateAsync(payload, new Core2EnterpriseUser { Identifier = "uat.kioskuser5" },
+            TestAppId, BuildValidAppConfig(), UpdateStep(), "corr-1");
+
+        Assert.NotNull(body);
+        return JObject.Parse(body!);
+    }
+
+    [Fact]
+    public async Task UpdateAsync_SendsGroupIdAsNull_WhenStatusIs1AndGroupIdIs0()
+    {
+        var sent = await SendUpdateAsync(UserPayload(status: 1, groupId: 0));
+
+        Assert.Equal(JTokenType.Null, sent["groupID"]!.Type);
+        // The rest of the payload is unchanged.
+        Assert.Equal(1, sent["status"]!.Value<int>());
+        Assert.Equal("uat.kioskuser5", sent["login"]!.Value<string>());
+        Assert.Equal("uat.kioskuser5@kloudynet.com", sent["email"]!.Value<string>());
+        Assert.Equal("UAT Kiosk User 5", sent["name"]!.Value<string>());
+        Assert.Equal("114579013", sent["tel"]!.Value<string>());
+    }
+
+    [Fact]
+    public async Task UpdateAsync_KeepsGroupId0_WhenStatusIsActive()
+    {
+        var sent = await SendUpdateAsync(UserPayload(status: 0, groupId: 0));
+
+        Assert.Equal(JTokenType.Integer, sent["groupID"]!.Type);
+        Assert.Equal(0, sent["groupID"]!.Value<int>());
+    }
+
+    [Fact]
+    public async Task UpdateAsync_KeepsGroupId_WhenStatusIs1AndGroupIdIsNotZero()
+    {
+        var sent = await SendUpdateAsync(UserPayload(status: 1, groupId: 34));
+
+        Assert.Equal(34, sent["groupID"]!.Value<int>());
+    }
+
+    [Fact]
+    public async Task UpdateAsync_DoesNotAddGroupId_WhenPayloadHasNone()
+    {
+        var payload = UserPayload(status: 1, groupId: 0);
+        payload.Remove("groupID");
+
+        var sent = await SendUpdateAsync(payload);
+
+        Assert.Null(sent.Property("groupID"));
+    }
+
+    [Fact]
+    public async Task UpdateAsync_DoesNotChangeThePayloadObjectItWasGiven()
+    {
+        var payload = UserPayload(status: 1, groupId: 0);
+
+        await SendUpdateAsync(payload);
+
+        Assert.Equal(JTokenType.Integer, payload["groupID"]!.Type);
+        Assert.Equal(0, payload["groupID"]!.Value<int>());
+    }
+
+    [Fact]
+    public async Task UpdateAsync_Throws_WhenKioskRejectsTheUpdate()
+    {
+        var sut = CreateUpdateSut((_, _) => { },
+            Reply("""{"result":null,"success":false,"error":{"message":"Invalid GroupID!"}}""", HttpStatusCode.InternalServerError));
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => sut.UpdateAsync(
+            UserPayload(status: 1, groupId: 0), new Core2EnterpriseUser { Identifier = "uat.kioskuser5" },
+            TestAppId, BuildValidAppConfig(), UpdateStep(), "corr-1"));
+        Assert.Contains("Invalid GroupID!", ex.Message);
     }
 
     // Auth endpoint returns non-2xx — must throw AuthenticationException with status code and body
