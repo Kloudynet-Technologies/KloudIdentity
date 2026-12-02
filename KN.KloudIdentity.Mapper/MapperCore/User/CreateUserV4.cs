@@ -80,14 +80,14 @@ public class CreateUserV4(
                 : await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig);            
             
             Log.Information(
-                "Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Payload: {Payload}",
+                "[CreateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Payload: {Payload}",
                 appId, correlationID, step.StepOrder, JsonConvert.SerializeObject(payload));
 
             // Payload validation
             var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
             if (!payloadValidationResult.Item1)
             {
-                Log.Error("Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Error: {Error}", appId, correlationID, step.StepOrder, payloadValidationResult.Item2);
+                Log.Error("[CreateUserV4] Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Error: {Error}", appId, correlationID, step.StepOrder, payloadValidationResult.Item2);
                 throw new PayloadValidationException(appId, payloadValidationResult.Item2);
             }
 
@@ -170,14 +170,14 @@ public class CreateUserV4(
         var userAttributes = GetUserAttributes(_appConfig.UserAttributeSchemas, _appConfig.IntegrationMethodOutbound);
         var payload = await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig);
         Log.Information(
-            "Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Payload: {Payload}",
+            "[CreateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Payload: {Payload}",
             appId, correlationID, JsonConvert.SerializeObject(payload));
 
         // Step 3: Payload validation
         var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
         if (!payloadValidationResult.Item1)
         {
-            Log.Error("Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Error: {Error}", appId, correlationID, payloadValidationResult.Item2);
+            Log.Error("[CreateUserV4] Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Error: {Error}", appId, correlationID, payloadValidationResult.Item2);
             throw new PayloadValidationException(appId, payloadValidationResult.Item2);
         }
 

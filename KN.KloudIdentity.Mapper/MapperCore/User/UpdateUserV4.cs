@@ -109,6 +109,10 @@ public class UpdateUserV4(
             // Execute custom logic
             payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationId);
 
+            Log.Information(
+                "[UpdateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Payload: {Payload}",
+                appId, correlationId, JsonConvert.SerializeObject(payload));
+
             // Step 4: Update user
             await integrationOp.UpdateAsync(payload, user, appId, _appConfig, step, correlationId, CancellationToken.None);
 
