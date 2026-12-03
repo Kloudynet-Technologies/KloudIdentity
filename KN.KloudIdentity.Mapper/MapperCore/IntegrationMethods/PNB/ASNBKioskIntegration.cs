@@ -7,6 +7,7 @@ using KN.KloudIdentity.Mapper.Domain.Application;
 using KN.KloudIdentity.Mapper.Domain.Authentication;
 using KN.KloudIdentity.Mapper.Domain.Mapping;
 using KN.KloudIdentity.Mapper.Infrastructure.ExternalAPICalls.Abstractions;
+using KN.KloudIdentity.Mapper.Utils;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.SCIM;
@@ -20,9 +21,9 @@ public class ASNBKioskIntegration : RESTIntegrationV4
 {
     private readonly ISecretManager _secretManager;
     private readonly AppSettings _appSettings;
-    private const string TokenAuthPath = "/TokenAuth/Authenticate";
     private const string SchemaUrnPrefix = "urn:kn:ki:schema:";
     private const int MaxLoggedBodyLength = 500;
+    private const int KioskSuspendedStatus = 1; // 0 = Active, 1 = Suspended
 
     public ASNBKioskIntegration(
         IAuthContext authContext,
@@ -187,6 +188,47 @@ public class ASNBKioskIntegration : RESTIntegrationV4
     }
 
     /// <summary>
+    /// Sends the update, with one Kiosk-specific change for suspend / deprovision requests: when the payload has
+    /// <c>status</c> = 1 (suspended) and <c>groupID</c> = 0, <c>groupID</c> is sent as JSON null. An unassigned user
+    /// has no group, the mapper turns the empty value into 0, and Kiosk rejects that with "Invalid GroupID!".
+    /// A payload with any other status, or a non-zero groupID, is sent as it is.
+    /// </summary>
+    public override async Task UpdateAsync(
+        dynamic payload,
+        Core2EnterpriseUser resource,
+        string appId,
+        AppConfig appConfig,
+        ActionStep actionStep,
+        string correlationId,
+        CancellationToken cancellationToken = default)
+    {
+        JObject jPayload = payload as JObject ?? JObject.FromObject(payload);
+
+        if (IsSuspendedWithoutGroup(jPayload))
+        {
+            // Copy first: the caller's payload object is left unchanged.
+            jPayload = (JObject)jPayload.DeepClone();
+            // The property already exists (IsSuspendedWithoutGroup found it), so its own spelling is kept.
+            jPayload.Property(AppConstant.AsnbKioskGroupIdFieldName, StringComparison.OrdinalIgnoreCase)!.Value =
+                JValue.CreateNull();
+
+            Log.Information(
+                "[ASNBKioskIntegration] Suspend/deprovision update: {GroupField} 0 sent as null for resource {ResourceId}. AppId: {AppId}, CorrelationID: {CorrelationID}",
+                AppConstant.AsnbKioskGroupIdFieldName, resource.Identifier, appId, correlationId);
+        }
+
+        await base.UpdateAsync(jPayload, resource, appId, appConfig, actionStep, correlationId, cancellationToken);
+    }
+
+    private static bool IsSuspendedWithoutGroup(JObject payload) =>
+        IsInteger(payload.GetValue(AppConstant.AsnbKioskStatusFieldName, StringComparison.OrdinalIgnoreCase),
+            KioskSuspendedStatus)
+        && IsInteger(payload.GetValue(AppConstant.AsnbKioskGroupIdFieldName, StringComparison.OrdinalIgnoreCase), 0);
+
+    private static bool IsInteger(JToken? token, long expected) =>
+        token is { Type: JTokenType.Integer } && token.Value<long>() == expected;
+
+    /// <summary>
     /// The Kiosk API has no get-by-id endpoint, only GetAllUsers. The configured GET endpoint is called and the
     /// user whose <c>login</c> equals the SCIM identifier is picked from <c>result.kmsUserList</c>.
     /// </summary>
@@ -231,12 +273,12 @@ public class ASNBKioskIntegration : RESTIntegrationV4
         }
 
         // "result" is a JSON null (not a C# null) in Kiosk error replies, so it must be tested as an object.
-        if ((json["result"] as JObject)?["kmsUserList"] is not JArray users)
+        if ((json["result"] as JObject)?[AppConstant.AsnbKioskUserListFieldName] is not JArray users)
             throw new InvalidOperationException(
                 $"Kiosk GetAllUsers response has no result.kmsUserList for app {appConfig.AppId}.");
 
         var match = users.OfType<JObject>().FirstOrDefault(u =>
-            string.Equals(u["login"]?.ToString()?.Trim(), identifier.Trim(), StringComparison.OrdinalIgnoreCase));
+            string.Equals(u[AppConstant.AsnbKioskLoginFieldName]?.ToString()?.Trim(), identifier.Trim(), StringComparison.OrdinalIgnoreCase));
 
         if (match == null)
         {
@@ -246,7 +288,7 @@ public class ASNBKioskIntegration : RESTIntegrationV4
             throw new Common.Exceptions.NotFoundException($"User not found with identifier: {identifier}");
         }
 
-        var login = match["login"]!.ToString();
+        var login = match[AppConstant.AsnbKioskLoginFieldName]!.ToString();
         return new Core2EnterpriseUser
         {
             Identifier = identifier,
@@ -262,13 +304,13 @@ public class ASNBKioskIntegration : RESTIntegrationV4
 
         var apiIndex = Array.FindIndex(
             segments,
-            s => s.Equals("api", StringComparison.OrdinalIgnoreCase));
+            s => s.Equals(AppConstant.AsnbKioskApiPathSegment, StringComparison.OrdinalIgnoreCase));
 
         if (apiIndex < 0)
             throw new InvalidOperationException(
                 $"Cannot derive ASNB auth URL: '/api' segment not found in endpoint '{getEndpoint}'.");
 
         var basePath = string.Join("/", segments.Take(apiIndex + 1));
-        return $"{uri.Scheme}://{uri.Authority}/{basePath}{TokenAuthPath}";
+        return $"{uri.Scheme}://{uri.Authority}/{basePath}{AppConstant.AsnbKioskTokenAuthPath}";
     }
 }

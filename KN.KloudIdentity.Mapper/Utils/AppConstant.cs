@@ -26,4 +26,20 @@ public class AppConstant
     public const string AsnbBoLockActionValue = "LOCK";
 
     #endregion
+
+    #region ASNB Kiosk Integration
+
+    // Auth: POST {base}/api/TokenAuth/Authenticate
+    public const string AsnbKioskTokenAuthPath = "/TokenAuth/Authenticate";
+    public const string AsnbKioskApiPathSegment = "api";
+
+    // GetAllUsers reply: result.kmsUserList
+    public const string AsnbKioskUserListFieldName = "kmsUserList";
+
+    // User payload / record fields
+    public const string AsnbKioskLoginFieldName = "login";
+    public const string AsnbKioskStatusFieldName = "status";
+    public const string AsnbKioskGroupIdFieldName = "groupID";
+
+    #endregion
 }
