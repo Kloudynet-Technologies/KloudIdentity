@@ -267,4 +267,32 @@ public class RESTIntegrationV4ProvisionTests
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => sut.ProvisionAsync(new JObject(), AppId, MakeAppConfig(), step, "corr-1"));
     }
+
+    // An EDIT action can hold several steps with different verbs (Flagright: PATCH role, then POST statusChange).
+    [Theory]
+    [InlineData(HttpVerbs.PATCH, "PATCH")]
+    [InlineData(HttpVerbs.POST, "POST")]
+    [InlineData(HttpVerbs.PUT, "PUT")]
+    public async Task ReplaceAsync_SendsStepVerb_ToFormattedEndpoint(HttpVerbs verb, string expectedMethod)
+    {
+        string? method = null, url = null;
+        var sut = CreateSut("{}", (req, _) => { method = req.Method.Method; url = req.RequestUri!.ToString(); });
+        var step = new ActionStep { StepOrder = 2, HttpVerb = verb, EndPoint = Endpoint + "/{0}/statusChange" };
+        var user = new Core2EnterpriseUser { Identifier = "jane@x.com" };
+
+        await sut.ReplaceAsync(new JObject { ["status"] = "ACTIVE" }, user, AppId, MakeAppConfig(), step, "corr-1");
+
+        Assert.Equal(expectedMethod, method);
+        Assert.Equal(Endpoint + "/jane@x.com/statusChange", url);
+    }
+
+    [Fact]
+    public async Task ReplaceAsync_Throws_NotSupported_ForDeleteVerb()
+    {
+        var sut = CreateSut("{}");
+        var step = new ActionStep { StepOrder = 1, HttpVerb = HttpVerbs.DELETE, EndPoint = Endpoint + "/{0}" };
+
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => sut.ReplaceAsync(new JObject(), new Core2EnterpriseUser { Identifier = "a@b.c" }, AppId, MakeAppConfig(), step, "corr-1"));
+    }
 }
