@@ -89,36 +89,43 @@ public class UpdateUserV4(
 
         foreach (var step in actionSteps)
         {
-            var attributes = step.UserAttributeSchemas?.ToList() ?? [];
-
-            var payload = (_appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
-                           || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle)
-                ? await integrationOp.MapAndPreparePayloadAsync(attributes, user, _appConfig, step, CancellationToken.None)
-                : await integrationOp.MapAndPreparePayloadAsync(attributes, user, _appConfig);
-            Log.Information(
-                "[UpdateUserV4] Payload mapped and prepared successfully for Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}",
-                user.Identifier, appId, correlationId);
-
-            var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationId);
-            if (!payloadValidationResult.Item1)
+            try
             {
-                Log.Error($"[UpdateUserV4] Payload validation failed for ActionStep {step.StepOrder}, AppId: {appId}, CorrelationID: {correlationId}. Errors: {string.Join(", ", payloadValidationResult.Item2)}");
-                throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                var attributes = step.UserAttributeSchemas?.ToList() ?? [];
+
+                var payload = (_appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
+                               || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle)
+                    ? await integrationOp.MapAndPreparePayloadAsync(attributes, user, _appConfig, step, CancellationToken.None)
+                    : await integrationOp.MapAndPreparePayloadAsync(attributes, user, _appConfig);
+                Log.Information(
+                    "[UpdateUserV4] Payload mapped and prepared successfully for Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}",
+                    user.Identifier, appId, correlationId);
+
+                var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationId);
+                if (!payloadValidationResult.Item1)
+                {
+                    Log.Error($"[UpdateUserV4] Payload validation failed for ActionStep {step.StepOrder}, AppId: {appId}, CorrelationID: {correlationId}. Errors: {string.Join(", ", payloadValidationResult.Item2)}");
+                    throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                }
+
+                // Execute custom logic
+                payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationId);
+
+                Log.Information(
+                    "[UpdateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Payload: {Payload}",
+                    appId, correlationId, JsonConvert.SerializeObject(payload));
+
+                // Step 4: Update user
+                await integrationOp.UpdateAsync(payload, user, appId, _appConfig, step, correlationId, CancellationToken.None);
+
+                Log.Information(
+                    "[UpdateUserV4] User updated successfully for Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}",
+                    user.Identifier, appId, correlationId);
             }
-
-            // Execute custom logic
-            payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationId);
-
-            Log.Information(
-                "[UpdateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Payload: {Payload}",
-                appId, correlationId, JsonConvert.SerializeObject(payload));
-
-            // Step 4: Update user
-            await integrationOp.UpdateAsync(payload, user, appId, _appConfig, step, correlationId, CancellationToken.None);
-
-            Log.Information(
-                "[UpdateUserV4] User updated successfully for Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}",
-                user.Identifier, appId, correlationId);
+            catch (Exception ex) when (step.IsMandatory == false)
+            {
+                Log.Warning(ex, "[UpdateUserV4] Optional step {StepOrder} failed and was skipped (IsMandatory=false). AppId: {AppId}, CorrelationID: {CorrelationID}", step.StepOrder, appId, correlationId);
+            }
         }
     }
 

@@ -70,34 +70,41 @@ public class CreateUserV4(
 
         foreach (var step in apiSteps)
         {
-            // Attribute mapping
-            var userAttributes = step.UserAttributeSchemas?.ToList() ?? [];
-
-            var isSoap = _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
-                         || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle;
-            var payload = isSoap
-                ? await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig, step, CancellationToken.None)
-                : await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig);            
-            
-            Log.Information(
-                "[CreateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Payload: {Payload}",
-                appId, correlationID, step.StepOrder, JsonConvert.SerializeObject(payload));
-
-            // Payload validation
-            var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
-            if (!payloadValidationResult.Item1)
+            try
             {
-                Log.Error("[CreateUserV4] Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Error: {Error}", appId, correlationID, step.StepOrder, payloadValidationResult.Item2);
-                throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                // Attribute mapping
+                var userAttributes = step.UserAttributeSchemas?.ToList() ?? [];
+
+                var isSoap = _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
+                             || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle;
+                var payload = isSoap
+                    ? await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig, step, CancellationToken.None)
+                    : await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig);            
+            
+                Log.Information(
+                    "[CreateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Payload: {Payload}",
+                    appId, correlationID, step.StepOrder, JsonConvert.SerializeObject(payload));
+
+                // Payload validation
+                var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
+                if (!payloadValidationResult.Item1)
+                {
+                    Log.Error("[CreateUserV4] Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Error: {Error}", appId, correlationID, step.StepOrder, payloadValidationResult.Item2);
+                    throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                }
+
+                // Execute custom logic
+                payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationID);
+
+                // Provisioning
+                var result = await integrationOp.ProvisionAsync(payload, appId, _appConfig, step, correlationID);
+                if (result is not null)
+                    resource.Identifier = result.Identifier;
             }
-
-            // Execute custom logic
-            payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationID);
-
-            // Provisioning
-            var result = await integrationOp.ProvisionAsync(payload, appId, _appConfig, step, correlationID);
-            if (result is not null)
-                resource.Identifier = result.Identifier;
+            catch (Exception ex) when (step.IsMandatory == false)
+            {
+                Log.Warning(ex, "[CreateUserV4] Optional step {StepOrder} failed and was skipped (IsMandatory=false). AppId: {AppId}, CorrelationID: {CorrelationID}", step.StepOrder, appId, correlationID);
+            }
         }
 
         // Step 6: Logging
