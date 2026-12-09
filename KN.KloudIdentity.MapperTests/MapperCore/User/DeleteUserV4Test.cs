@@ -168,4 +168,130 @@ public class DeleteUserV4Test
         // Assert
         Assert.True(task.IsCompletedSuccessfully);
     }
+
+    [Fact]
+    public async Task DeleteAsync_SkipsFailedStepAndContinues_WhenStepIsNotMandatory()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = false, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.DELETE,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        _mockTenantContext.Setup(x => x.TenantId).Returns("tenant1");
+        _mockGetFullAppConfigQuery.Setup(q => q.GetAppConfigByAppIdAsync("tenant1", "app1", It.IsAny<CancellationToken>())).ReturnsAsync(appConfig);
+        var integration = new Mock<IIntegrationBaseV2>();
+        integration.Setup(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        integration.Setup(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _integrationBaseFactoryMock.Setup(f => f.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>()))
+            .Returns(integration.Object);
+        _mockLogger.Setup(l => l.CreateLogAsync(It.IsAny<CreateLogEntity>(), CancellationToken.None)).Returns(Task.CompletedTask);
+        var user = new ResourceIdentifier { Identifier = "user1" };
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.DeleteAsync(user, "app1", "corr1");
+
+        // Assert
+        integration.Verify(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_Throws_WhenStepIsMandatory()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.DELETE,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        _mockTenantContext.Setup(x => x.TenantId).Returns("tenant1");
+        _mockGetFullAppConfigQuery.Setup(q => q.GetAppConfigByAppIdAsync("tenant1", "app1", It.IsAny<CancellationToken>())).ReturnsAsync(appConfig);
+        var integration = new Mock<IIntegrationBaseV2>();
+        integration.Setup(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        integration.Setup(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _integrationBaseFactoryMock.Setup(f => f.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>()))
+            .Returns(integration.Object);
+        _mockLogger.Setup(l => l.CreateLogAsync(It.IsAny<CreateLogEntity>(), CancellationToken.None)).Returns(Task.CompletedTask);
+        var user = new ResourceIdentifier { Identifier = "user1" };
+
+        var sut = CreateSut();
+
+        // Act
+        await Xunit.Assert.ThrowsAsync<InvalidOperationException>(() => sut.DeleteAsync(user, "app1", "corr1"));
+
+        // Assert
+        integration.Verify(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_Throws_WhenMandatoryFlagIsNull()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = null, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.DELETE,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        _mockTenantContext.Setup(x => x.TenantId).Returns("tenant1");
+        _mockGetFullAppConfigQuery.Setup(q => q.GetAppConfigByAppIdAsync("tenant1", "app1", It.IsAny<CancellationToken>())).ReturnsAsync(appConfig);
+        var integration = new Mock<IIntegrationBaseV2>();
+        integration.Setup(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        integration.Setup(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _integrationBaseFactoryMock.Setup(f => f.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>()))
+            .Returns(integration.Object);
+        _mockLogger.Setup(l => l.CreateLogAsync(It.IsAny<CreateLogEntity>(), CancellationToken.None)).Returns(Task.CompletedTask);
+        var user = new ResourceIdentifier { Identifier = "user1" };
+
+        var sut = CreateSut();
+
+        // Act
+        await Xunit.Assert.ThrowsAsync<InvalidOperationException>(() => sut.DeleteAsync(user, "app1", "corr1"));
+
+        // Assert
+        integration.Verify(i => i.DeleteAsync(It.IsAny<string>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
 }

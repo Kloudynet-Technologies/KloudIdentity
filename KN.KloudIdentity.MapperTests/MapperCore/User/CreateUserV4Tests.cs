@@ -1,3 +1,4 @@
+using KN.KloudIdentity.Mapper.Domain.Mapping;
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
@@ -337,5 +338,144 @@ public class CreateUserV4Tests
         // Simulate PropertyAccessorCacheUtil.GetPropertyValue returns null by not setting the property on user
         // Act & Assert
         await Assert.ThrowsAsync<ArgumentException>(() => sut.ExecuteAsync(user, appId, correlationId));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_REST_SkipsFailedStepAndContinues_WhenStepIsNotMandatory()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = false, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.CREATE,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        var integration = new Mock<IIntegrationBaseV2>();
+        integration.Setup(x => x.ValidatePayloadAsync(It.IsAny<object>(), It.IsAny<AppConfig>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.FromResult<(bool, string[])>((true, Array.Empty<string>())));
+        integration.Setup(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        integration.Setup(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Core2EnterpriseUser { Identifier = "fromStep2" });
+        _mockGetFullAppConfigQuery.Setup(x => x.GetAppConfigByAppIdAsync("tenant1", "app1", It.IsAny<CancellationToken>())).ReturnsAsync(appConfig);
+        _mockOptions.Setup(x => x.Value).Returns(new AppSettings
+        {
+            UserMigration = new UserMigrationOptions { AppFeatureEnabledMap = new Dictionary<string, bool> { { "app1", false } } }
+        });
+        var user = new Core2EnterpriseUser { UserName = "testuser" };
+
+        var sut = CreateSut();
+        _mockOptions.Setup(x => x.Value).Returns(new AppSettings { UserMigration = new UserMigrationOptions { AppFeatureEnabledMap = new Dictionary<string, bool> { { "app1", false } } } });
+        _mockIntegrationFactory.Setup(x => x.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>())).Returns(integration.Object);
+
+        // Act
+        var result = await sut.ExecuteAsync(user, "app1", "corr1");
+
+        // Assert
+        integration.Verify(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal("fromStep2", result.Identifier);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_REST_Throws_WhenStepIsMandatory()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.CREATE,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        var integration = new Mock<IIntegrationBaseV2>();
+        integration.Setup(x => x.ValidatePayloadAsync(It.IsAny<object>(), It.IsAny<AppConfig>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.FromResult<(bool, string[])>((true, Array.Empty<string>())));
+        integration.Setup(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        integration.Setup(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Core2EnterpriseUser { Identifier = "fromStep2" });
+        _mockGetFullAppConfigQuery.Setup(x => x.GetAppConfigByAppIdAsync("tenant1", "app1", It.IsAny<CancellationToken>())).ReturnsAsync(appConfig);
+        _mockOptions.Setup(x => x.Value).Returns(new AppSettings
+        {
+            UserMigration = new UserMigrationOptions { AppFeatureEnabledMap = new Dictionary<string, bool> { { "app1", false } } }
+        });
+        var user = new Core2EnterpriseUser { UserName = "testuser" };
+
+        var sut = CreateSut();
+        _mockOptions.Setup(x => x.Value).Returns(new AppSettings { UserMigration = new UserMigrationOptions { AppFeatureEnabledMap = new Dictionary<string, bool> { { "app1", false } } } });
+        _mockIntegrationFactory.Setup(x => x.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>())).Returns(integration.Object);
+
+        // Act
+        await Xunit.Assert.ThrowsAsync<InvalidOperationException>(() => sut.ExecuteAsync(user, "app1", "corr1"));
+
+        // Assert
+        integration.Verify(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_REST_Throws_WhenMandatoryFlagIsNull()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = null, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.CREATE,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        var integration = new Mock<IIntegrationBaseV2>();
+        integration.Setup(x => x.ValidatePayloadAsync(It.IsAny<object>(), It.IsAny<AppConfig>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.FromResult<(bool, string[])>((true, Array.Empty<string>())));
+        integration.Setup(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        integration.Setup(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Core2EnterpriseUser { Identifier = "fromStep2" });
+        _mockGetFullAppConfigQuery.Setup(x => x.GetAppConfigByAppIdAsync("tenant1", "app1", It.IsAny<CancellationToken>())).ReturnsAsync(appConfig);
+        _mockOptions.Setup(x => x.Value).Returns(new AppSettings
+        {
+            UserMigration = new UserMigrationOptions { AppFeatureEnabledMap = new Dictionary<string, bool> { { "app1", false } } }
+        });
+        var user = new Core2EnterpriseUser { UserName = "testuser" };
+
+        var sut = CreateSut();
+        _mockOptions.Setup(x => x.Value).Returns(new AppSettings { UserMigration = new UserMigrationOptions { AppFeatureEnabledMap = new Dictionary<string, bool> { { "app1", false } } } });
+        _mockIntegrationFactory.Setup(x => x.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>())).Returns(integration.Object);
+
+        // Act
+        await Xunit.Assert.ThrowsAsync<InvalidOperationException>(() => sut.ExecuteAsync(user, "app1", "corr1"));
+
+        // Assert
+        integration.Verify(x => x.ProvisionAsync(It.IsAny<object>(), It.IsAny<string>(), appConfig, step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 }
