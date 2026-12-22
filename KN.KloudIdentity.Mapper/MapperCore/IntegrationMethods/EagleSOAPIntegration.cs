@@ -195,6 +195,8 @@ public class EagleSOAPIntegration : SOAPIntegration
         }
 
         var json = await FetchEagleUserJsonAsync(getEndpoint, identifier, appConfig, cancellationToken);
+        _ = ParseEagleRestUserResponse(json, identifier)
+            ?? throw new HttpResponseException(HttpStatusCode.NotFound);
         var groupNames = ParseEagleRestUserGroupNames(json);
 
         if (groupNames.Count == 0)
