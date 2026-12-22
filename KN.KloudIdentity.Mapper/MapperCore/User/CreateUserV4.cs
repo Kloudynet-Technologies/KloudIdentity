@@ -48,12 +48,22 @@ public class CreateUserV4(
         }
 
         // Step 3: Handle multistep API calls if applicable
-        resource = (_appConfig.IntegrationMethodOutbound == IntegrationMethods.REST || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle)
-            ? await ExecuteMultistepForRESTAsync(resource, appId, correlationID)
-            : await ExecuteGenericUserCreationLogicAsync(resource, appId, correlationID);
+        resource = await ExecuteUserCreationAsync(resource, appId, correlationID);
 
         // Step 4: Return the updated user.
         return resource;
+    }
+
+    // Single place that picks the creation path, so the migration fallbacks (no migration row found,
+    // storage not configured) create the user exactly as a non-migration create does. Calling the
+    // generic logic directly skipped the multistep CREATE action steps and sent an empty payload.
+    private Task<Core2EnterpriseUser> ExecuteUserCreationAsync(Core2EnterpriseUser resource, string appId, string correlationID)
+    {
+        return _appConfig.IntegrationMethodOutbound == IntegrationMethods.REST
+               || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
+               || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle
+            ? ExecuteMultistepForRESTAsync(resource, appId, correlationID)
+            : ExecuteGenericUserCreationLogicAsync(resource, appId, correlationID);
     }
 
     protected virtual async Task<Core2EnterpriseUser> ExecuteMultistepForRESTAsync(Core2EnterpriseUser resource, string appId, string correlationID)
@@ -70,34 +80,41 @@ public class CreateUserV4(
 
         foreach (var step in apiSteps)
         {
-            // Attribute mapping
-            var userAttributes = step.UserAttributeSchemas?.ToList() ?? [];
-
-            var isSoap = _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
-                         || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle;
-            var payload = isSoap
-                ? await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig, step, CancellationToken.None)
-                : await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig);            
-            
-            Log.Information(
-                "[CreateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Payload: {Payload}",
-                appId, correlationID, step.StepOrder, JsonConvert.SerializeObject(payload));
-
-            // Payload validation
-            var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
-            if (!payloadValidationResult.Item1)
+            try
             {
-                Log.Error("[CreateUserV4] Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Error: {Error}", appId, correlationID, step.StepOrder, payloadValidationResult.Item2);
-                throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                // Attribute mapping
+                var userAttributes = step.UserAttributeSchemas?.ToList() ?? [];
+
+                var isSoap = _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
+                             || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle;
+                var payload = isSoap
+                    ? await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig, step, CancellationToken.None)
+                    : await integrationOp.MapAndPreparePayloadAsync(userAttributes, resource, _appConfig);            
+            
+                Log.Information(
+                    "[CreateUserV4] Payload mapped and prepared successfully for AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Payload: {Payload}",
+                    appId, correlationID, step.StepOrder, JsonConvert.SerializeObject(payload));
+
+                // Payload validation
+                var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
+                if (!payloadValidationResult.Item1)
+                {
+                    Log.Error("[CreateUserV4] Payload validation failed. AppId: {AppId}, CorrelationID: {CorrelationID}, Step: {Step}, Error: {Error}", appId, correlationID, step.StepOrder, payloadValidationResult.Item2);
+                    throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                }
+
+                // Execute custom logic
+                payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationID);
+
+                // Provisioning
+                var result = await integrationOp.ProvisionAsync(payload, appId, _appConfig, step, correlationID);
+                if (result is not null)
+                    resource.Identifier = result.Identifier;
             }
-
-            // Execute custom logic
-            payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationID);
-
-            // Provisioning
-            var result = await integrationOp.ProvisionAsync(payload, appId, _appConfig, step, correlationID);
-            if (result is not null)
-                resource.Identifier = result.Identifier;
+            catch (Exception ex) when (step.IsMandatory == false)
+            {
+                Log.Warning(ex, "[CreateUserV4] Optional step {StepOrder} failed and was skipped (IsMandatory=false). AppId: {AppId}, CorrelationID: {CorrelationID}", step.StepOrder, appId, correlationID);
+            }
         }
 
         // Step 6: Logging
@@ -121,14 +138,14 @@ public class CreateUserV4(
         if (_azureStorageManager == null)
         {
             Log.Warning("AzureStorageManager is not configured. Skipping user migration logic. AppId: {AppId}, CorrelationID: {CorrelationID}", appId, correlationID);
-            return await ExecuteGenericUserCreationLogicAsync(resource, appId, correlationID);
+            return await ExecuteUserCreationAsync(resource, appId, correlationID);
         }
 
         var userMigrationData = await _azureStorageManager.GetUserMigrationDataAsync(appId, correlationPropertyValue);
         if (userMigrationData == null)
         {
             Log.Information("No user migration data found for AppId: {AppId}, CorrelationID: {CorrelationID}. Proceeding with user creation.", appId, correlationID);
-            return await ExecuteGenericUserCreationLogicAsync(resource, appId, correlationID);
+            return await ExecuteUserCreationAsync(resource, appId, correlationID);
         }
 
         Log.Information("User migration data found for AppId: {AppId}, CorrelationID: {CorrelationID}. Proceeding with user migration.", appId, correlationID);

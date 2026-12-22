@@ -65,9 +65,16 @@ public class DeleteUserV4(
 
         foreach (var actionStep in actionSteps)
         {
-            Log.Information("Processing ActionStep {StepOrder} with HttpVerb {HttpVerb}", actionStep.StepOrder,
-                actionStep.HttpVerb);
-            await integrationOp.DeleteAsync(identifier, appId, _appConfig, actionStep, correlationId);
+            try
+            {
+                Log.Information("Processing ActionStep {StepOrder} with HttpVerb {HttpVerb}", actionStep.StepOrder,
+                    actionStep.HttpVerb);
+                await integrationOp.DeleteAsync(identifier, appId, _appConfig, actionStep, correlationId);
+            }
+            catch (Exception ex) when (actionStep.IsMandatory == false)
+            {
+                Log.Warning(ex, "[DeleteUserV4] Optional step {StepOrder} failed and was skipped (IsMandatory=false). AppId: {AppId}, CorrelationID: {CorrelationID}", actionStep.StepOrder, appId, correlationId);
+            }
         }
     }
 

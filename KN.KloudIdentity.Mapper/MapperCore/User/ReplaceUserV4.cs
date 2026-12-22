@@ -67,32 +67,39 @@ public class ReplaceUserV4(
 
         foreach (var step in actionSteps)
         {
-            Log.Information($"[ReplaceUserV4] Processing ActionStep {step.StepOrder} with HttpVerb {step.HttpVerb}");
-
-            var attributes = step.UserAttributeSchemas?.ToList() ?? [];
-
-            var isSoap = _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
-                         || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle;
-            var payload = isSoap
-                ? await integrationOp.MapAndPreparePayloadAsync(attributes, resource, _appConfig, step, CancellationToken.None)
-                : await integrationOp.MapAndPreparePayloadAsync(attributes, resource, _appConfig);
-            
-            Log.Information($"[ReplaceUserV4] Payload mapped and prepared successfully for ActionStep {step.StepOrder}, AppId: {appId}, CorrelationID: {correlationID}");
-
-            var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
-            if (!payloadValidationResult.Item1)
+            try
             {
-                Log.Error($"[ReplaceUserV4] Payload validation failed for ActionStep {step.StepOrder}, AppId: {appId}, CorrelationID: {correlationID}. Errors: {string.Join(", ", payloadValidationResult.Item2)}");
-                throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                Log.Information($"[ReplaceUserV4] Processing ActionStep {step.StepOrder} with HttpVerb {step.HttpVerb}");
+
+                var attributes = step.UserAttributeSchemas?.ToList() ?? [];
+
+                var isSoap = _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAP
+                             || _appConfig.IntegrationMethodOutbound == IntegrationMethods.SOAPEagle;
+                var payload = isSoap
+                    ? await integrationOp.MapAndPreparePayloadAsync(attributes, resource, _appConfig, step, CancellationToken.None)
+                    : await integrationOp.MapAndPreparePayloadAsync(attributes, resource, _appConfig);
+            
+                Log.Information($"[ReplaceUserV4] Payload mapped and prepared successfully for ActionStep {step.StepOrder}, AppId: {appId}, CorrelationID: {correlationID}");
+
+                var payloadValidationResult = await integrationOp.ValidatePayloadAsync(payload, _appConfig, correlationID);
+                if (!payloadValidationResult.Item1)
+                {
+                    Log.Error($"[ReplaceUserV4] Payload validation failed for ActionStep {step.StepOrder}, AppId: {appId}, CorrelationID: {correlationID}. Errors: {string.Join(", ", payloadValidationResult.Item2)}");
+                    throw new PayloadValidationException(appId, payloadValidationResult.Item2);
+                }
+
+                payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationID);
+
+                // Call the integration method's ReplaceAsync
+                var result = await integrationOp.ReplaceAsync(payload, resource, _appConfig.AppId, _appConfig, step, correlationID, CancellationToken.None);
+                resource.Identifier = result.Identifier;
+
+                Log.Information($"[ReplaceUserV4] Successfully processed ActionStep {step.StepOrder} for user {resource.Identifier}");
             }
-
-            payload = await ExecuteCustomLogicAsync(payload, _appConfig, correlationID);
-
-            // Call the integration method's ReplaceAsync
-            var result = await integrationOp.ReplaceAsync(payload, resource, _appConfig.AppId, _appConfig, step, correlationID, CancellationToken.None);
-            resource.Identifier = result.Identifier;
-
-            Log.Information($"[ReplaceUserV4] Successfully processed ActionStep {step.StepOrder} for user {resource.Identifier}");
+            catch (Exception ex) when (step.IsMandatory == false)
+            {
+                Log.Warning(ex, "[ReplaceUserV4] Optional step {StepOrder} failed and was skipped (IsMandatory=false). AppId: {AppId}, CorrelationID: {CorrelationID}", step.StepOrder, appId, correlationID);
+            }
         }
     }
 

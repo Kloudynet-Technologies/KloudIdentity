@@ -494,4 +494,160 @@ public class UpdateUserV4Tests
         await Assert.ThrowsAnyAsync<ArgumentException>(() => sut.UpdateAsync(patch, "app1", "corr1"));
         Assert.False(_patchOperationContext.IsCaptured);
     }
+
+    [Fact]
+    public async Task UpdateAsync_SkipsFailedStepAndContinues_WhenStepIsNotMandatory()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = false, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.EDIT,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        _integrationBaseFactoryMock.Setup(f => f.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>()))
+            .Returns(_integrationBaseMock.Object);
+        _integrationBaseMock.Setup(m => m.MapAndPreparePayloadAsync(It.IsAny<List<AttributeSchema>>(), It.IsAny<Core2EnterpriseUser>(), CancellationToken.None))
+            .ReturnsAsync(new object());
+        _integrationBaseMock.Setup(m => m.ValidatePayloadAsync(It.IsAny<object>(), appConfig, It.IsAny<string>(), CancellationToken.None))
+            .Returns(Task.FromResult((true, new string[] { })));
+        _integrationBaseMock.Setup(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+                step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        _integrationBaseMock.Setup(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+                step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _loggerMock.Setup(l => l.CreateLogAsync(It.IsAny<CreateLogEntity>(), CancellationToken.None)).Returns(Task.CompletedTask);
+        var patchRequest = new PatchRequest2();
+        patchRequest.AddOperation(new PatchOperation2Combined { OperationName = "replace", Value = "abc" });
+        var user = new Patch
+        {
+            ResourceIdentifier = new ResourceIdentifier { Identifier = "user1" },
+            PatchRequest = patchRequest
+        };
+
+        var sut = CreateSut(appConfig);
+
+        // Act
+        await sut.UpdateAsync(user, "app1", "corr1");
+
+        // Assert
+        _integrationBaseMock.Verify(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+            step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UpdateAsync_Throws_WhenStepIsMandatory()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.EDIT,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        _integrationBaseFactoryMock.Setup(f => f.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>()))
+            .Returns(_integrationBaseMock.Object);
+        _integrationBaseMock.Setup(m => m.MapAndPreparePayloadAsync(It.IsAny<List<AttributeSchema>>(), It.IsAny<Core2EnterpriseUser>(), CancellationToken.None))
+            .ReturnsAsync(new object());
+        _integrationBaseMock.Setup(m => m.ValidatePayloadAsync(It.IsAny<object>(), appConfig, It.IsAny<string>(), CancellationToken.None))
+            .Returns(Task.FromResult((true, new string[] { })));
+        _integrationBaseMock.Setup(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+                step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        _integrationBaseMock.Setup(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+                step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _loggerMock.Setup(l => l.CreateLogAsync(It.IsAny<CreateLogEntity>(), CancellationToken.None)).Returns(Task.CompletedTask);
+        var patchRequest = new PatchRequest2();
+        patchRequest.AddOperation(new PatchOperation2Combined { OperationName = "replace", Value = "abc" });
+        var user = new Patch
+        {
+            ResourceIdentifier = new ResourceIdentifier { Identifier = "user1" },
+            PatchRequest = patchRequest
+        };
+
+        var sut = CreateSut(appConfig);
+
+        // Act
+        await Xunit.Assert.ThrowsAsync<InvalidOperationException>(() => sut.UpdateAsync(user, "app1", "corr1"));
+
+        // Assert
+        _integrationBaseMock.Verify(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+            step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task UpdateAsync_Throws_WhenMandatoryFlagIsNull()
+    {
+        // Arrange
+        var step1 = new ActionStep { StepOrder = 1, IsMandatory = null, UserAttributeSchemas = new List<AttributeSchema>() };
+        var step2 = new ActionStep { StepOrder = 2, IsMandatory = true, UserAttributeSchemas = new List<AttributeSchema>() };
+        var appConfig = new AppConfig
+        {
+            AppId = "app1",
+            AuthenticationDetails = null!,
+            Actions = new List<Mapper.Domain.Application.Action>
+            {
+                new Mapper.Domain.Application.Action
+                {
+                    ActionName = ActionNames.EDIT,
+                    ActionTarget = ActionTargets.USER,
+                    ActionSteps = new List<ActionStep> { step1, step2 }
+                }
+            },
+            IntegrationMethodOutbound = IntegrationMethods.REST
+        };
+        _integrationBaseFactoryMock.Setup(f => f.GetIntegration(It.IsAny<IntegrationMethods>(), It.IsAny<string>()))
+            .Returns(_integrationBaseMock.Object);
+        _integrationBaseMock.Setup(m => m.MapAndPreparePayloadAsync(It.IsAny<List<AttributeSchema>>(), It.IsAny<Core2EnterpriseUser>(), CancellationToken.None))
+            .ReturnsAsync(new object());
+        _integrationBaseMock.Setup(m => m.ValidatePayloadAsync(It.IsAny<object>(), appConfig, It.IsAny<string>(), CancellationToken.None))
+            .Returns(Task.FromResult((true, new string[] { })));
+        _integrationBaseMock.Setup(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+                step1, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("step 1 failed"));
+        _integrationBaseMock.Setup(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+                step2, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _loggerMock.Setup(l => l.CreateLogAsync(It.IsAny<CreateLogEntity>(), CancellationToken.None)).Returns(Task.CompletedTask);
+        var patchRequest = new PatchRequest2();
+        patchRequest.AddOperation(new PatchOperation2Combined { OperationName = "replace", Value = "abc" });
+        var user = new Patch
+        {
+            ResourceIdentifier = new ResourceIdentifier { Identifier = "user1" },
+            PatchRequest = patchRequest
+        };
+
+        var sut = CreateSut(appConfig);
+
+        // Act
+        await Xunit.Assert.ThrowsAsync<InvalidOperationException>(() => sut.UpdateAsync(user, "app1", "corr1"));
+
+        // Assert
+        _integrationBaseMock.Verify(m => m.UpdateAsync(It.IsAny<object>(), It.IsAny<Core2EnterpriseUser>(), It.IsAny<string>(), appConfig,
+            step2, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
 }

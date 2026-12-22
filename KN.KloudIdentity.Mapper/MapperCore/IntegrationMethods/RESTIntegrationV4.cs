@@ -63,6 +63,8 @@ public class RESTIntegrationV4 : IIntegrationBaseV2
         {
             HttpVerbs.PUT => HttpMethod.Put,
             HttpVerbs.PATCH => HttpMethod.Patch,
+            // An EDIT action can include an action endpoint that is a POST (e.g. Flagright's /accounts/{0}/statusChange).
+            HttpVerbs.POST => HttpMethod.Post,
             _ => throw new NotSupportedException("Unsupported HTTP verb for Replace operation.")
         };
 
