@@ -9,6 +9,7 @@ using KN.KloudIdentity.Mapper.Domain.Application;
 using KN.KloudIdentity.Mapper.Domain.Authentication;
 using KN.KloudIdentity.Mapper.Domain.Mapping;
 using KN.KloudIdentity.Mapper.MapperCore;
+using KN.KloudIdentity.Mapper.MapperCore.User;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.SCIM;
@@ -1386,9 +1387,192 @@ public class EagleSOAPIntegrationTests
 
     #endregion
 
+    #region Disable without roles keeps current Eagle groups
+
+    //REINSERT (update) template with a <groups> repeat unit, as the Eagle CHANGE action step carries.
+    private const string ReinsertGroupsTemplate =
+        "<env><processingOptions>REINSERT</processingOptions><userId>SHAHIDA_M</userId>" +
+        "<accountState>{{accountState}}</accountState>" +
+        "<groups><group><groupCode>{{groupCode}}</groupCode><groupName>{{groupName}}</groupName>" +
+        "<centerCode>{{centerCode}}</centerCode><groupType>{{groupType}}</groupType>" +
+        "<isPrimaryRole>{{isPrimaryRole}}</isPrimaryRole></group></groups></env>";
+
+    private static PatchOperationContext CapturedPatch(params string[] paths)
+    {
+        var context = new PatchOperationContext();
+        context.Capture(paths.Select(p => (PatchOperation2Base)new PatchOperation2Combined(OperationName.Replace, p)));
+        return context;
+    }
+
+    private static TestHttpMessageHandler ExtractServiceReturning(string json) =>
+        new(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        });
+
+    private static string[] GroupNamesIn(string payload)
+    {
+        var doc = new XmlDocument { XmlResolver = null };
+        doc.LoadXml(payload);
+        return doc.SelectNodes("//*[local-name()='group']/*[local-name()='groupName']")!
+            .Cast<XmlNode>().Select(n => n.InnerText).ToArray();
+    }
+
+    private static string CurrentGroupsJson(string groupsJson) =>
+        "{\"userAdministrationTransactionMessage\":{\"userAdministrationTransaction\":[{\"user\":{" +
+        "\"userId\":\"SHAHIDA_M\",\"accountState\":\"U\",\"groups\":" + groupsJson + "}}]}}";
+
+    [Theory]
+    [InlineData("""{"group":[{"groupCode":"CenterRole","groupName":"PNB-ITSM UA ADMIN ROLE"},{"groupCode":"Business","groupName":"SUPER_USER_GROUP"}]}""")]
+    [InlineData("""[{"groupName":"PNB-ITSM UA ADMIN ROLE"},{"groupName":"SUPER_USER_GROUP"}]""")]
+    [InlineData("""{"group":[{"groupName":{"value":"PNB-ITSM UA ADMIN ROLE"}},{"groupName":{"value":"SUPER_USER_GROUP"}}]}""")]
+    public async Task MapAndPreparePayloadAsync_PatchDisableWithoutRoles_KeepsCurrentEagleGroups(string groupsJson)
+    {
+        var handler = ExtractServiceReturning(CurrentGroupsJson(groupsJson));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = false };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Equal(new[] { "PNB-ITSM UA ADMIN ROLE", "SUPER_USER_GROUP" }, GroupNamesIn(payload));
+        Assert.Contains("<accountState>D</accountState>", payload);
+        // Group metadata stays for the enrichment step, as for role-derived groups
+        Assert.Contains("{{groupCode}}", payload);
+
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Contains("userid=SHAHIDA_M", request.Uri!.Query);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_SingleCurrentGroupObject_IsKept()
+    {
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""{"group":{"groupName":"DEFAULT"}}"""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = false };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Equal(new[] { "DEFAULT" }, GroupNamesIn(payload));
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_PutDisableWithoutRoles_KeepsCurrentEagleGroups()
+    {
+        // No captured PATCH (PUT / replace): the resource is the whole user, so Active=false is a disable
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        var sut = CreateSut(handler);
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = false };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Equal(new[] { "DEFAULT" }, GroupNamesIn(payload));
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_DisableWithRoles_UsesRoles_AndDoesNotReadEagle()
+    {
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"OLD_GROUP"}]"""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active", "roles"));
+        var resource = new Core2EnterpriseUser
+        {
+            Identifier = "SHAHIDA_M",
+            Active = false,
+            Roles = new[] { new Role { Display = "DEFAULT" } }
+        };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Equal(new[] { "DEFAULT" }, GroupNamesIn(payload));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_DoesNotReadEagle()
+    {
+        // Active=false here is only the default of the empty PATCH user, not a disable
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("displayName"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", DisplayName = "Shahida" };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Empty(GroupNamesIn(payload));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_EnableWithoutRoles_DoesNotReadEagle()
+    {
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = true };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Empty(GroupNamesIn(payload));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_CreateTemplateWithoutReinsert_DoesNotReadEagle()
+    {
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        var sut = CreateSut(handler);
+        var schema = new List<AttributeSchema>
+        {
+            new() { DestinationField = "userId",       SourceValue = "UserName",                         MappingType = MappingTypes.Direct },
+            new() { DestinationField = "emailAddress", SourceValue = "ElectronicMailAddresses[0].Value", MappingType = MappingTypes.Direct },
+            new() { DestinationField = "userFullName", SourceValue = "DisplayName",                      MappingType = MappingTypes.Direct },
+            new() { DestinationField = "companyName",  SourceValue = "PNB",                              MappingType = MappingTypes.Constant }
+        };
+        var resource = new Core2EnterpriseUser { Identifier = "u1", UserName = "u1", DisplayName = "U One", Active = false };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            schema, resource, CreateAppConfig(), CreateActionStep(template: LoadFixture("CorrectedTemplate_CreateUser.xml")));
+
+        Assert.Empty(GroupNamesIn(payload));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{"userAdministrationTransactionMessage":{"userAdministrationTransaction":[{"user":{"userId":"SHAHIDA_M"}}]}}""")]
+    [InlineData("""{"userAdministrationTransactionMessage":{"userAdministrationTransaction":[{"user":{"userId":"SHAHIDA_M","groups":[{"groupCode":"CenterRole"},{"groupName":"  "}]}}]}}""")]
+    public async Task MapAndPreparePayloadAsync_DisableWhenEagleHasNoNamedGroups_SendsNoGroups(string json)
+    {
+        var sut = CreateSut(ExtractServiceReturning(json), patchContext: CapturedPatch("active"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = false };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Empty(GroupNamesIn(payload));
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_DisableWhenUserMissingInEagle_ThrowsNotFound()
+    {
+        var handler = new TestHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = false };
+
+        var ex = await Assert.ThrowsAsync<HttpResponseException>(() =>
+            sut.MapAndPreparePayloadAsync(
+                new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate)));
+        Assert.Equal(HttpStatusCode.NotFound, ex.Response.StatusCode);
+    }
+
+    #endregion
+
     #region Test Infrastructure
 
-    private static EagleSOAPIntegration CreateSut(TestHttpMessageHandler? handler = null, string token = "test-token", Dictionary<int, string>? tokens = null, bool fastDeleteVerify = false)
+    private static EagleSOAPIntegration CreateSut(TestHttpMessageHandler? handler = null, string token = "test-token", Dictionary<int, string>? tokens = null, bool fastDeleteVerify = false, IPatchOperationContext? patchContext = null)
     {
         handler ??= new TestHttpMessageHandler(_ =>
             XmlResponse(EagleAckXml(isNegative: false, correlationId: "default-corr")));
@@ -1411,7 +1595,8 @@ public class EagleSOAPIntegrationTests
             ? new NoDelayEagleSOAPIntegration(
                 authContextMock.Object, httpClientFactoryMock.Object, configuration, options, loggerMock.Object)
             : new EagleSOAPIntegration(
-                authContextMock.Object, httpClientFactoryMock.Object, configuration, options, loggerMock.Object);
+                authContextMock.Object, httpClientFactoryMock.Object, configuration, options, loggerMock.Object,
+                patchOperationContext: patchContext);
     }
 
     //Zero-delay delete-verification so the retry-exhaustion test does not sleep for real.
