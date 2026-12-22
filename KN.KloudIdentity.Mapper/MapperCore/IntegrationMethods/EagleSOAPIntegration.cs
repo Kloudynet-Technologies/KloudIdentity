@@ -13,6 +13,7 @@ using KN.KloudIdentity.Mapper.Domain;
 using KN.KloudIdentity.Mapper.Domain.Application;
 using KN.KloudIdentity.Mapper.Domain.Authentication;
 using KN.KloudIdentity.Mapper.Domain.Mapping;
+using KN.KloudIdentity.Mapper.MapperCore.User;
 using KN.KloudIdentity.Mapper.Utils;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
@@ -26,6 +27,7 @@ public class EagleSOAPIntegration : SOAPIntegration
     private const string DefaultOutputFormat = "json";
     private const string DefaultExtractStreamName = "eagle_ml-2-0_default_out_extract_service";
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IPatchOperationContext? _patchOperationContext;
 
     public EagleSOAPIntegration(
         IAuthContext authContext,
@@ -33,11 +35,13 @@ public class EagleSOAPIntegration : SOAPIntegration
         IConfiguration configuration,
         IOptions<AppSettings> appSettings,
         IKloudIdentityLogger logger,
-        IEnumerable<ISoapAuthApplier>? soapAuthAppliers = null)
+        IEnumerable<ISoapAuthApplier>? soapAuthAppliers = null,
+        IPatchOperationContext? patchOperationContext = null)
         : base(authContext, httpClientFactory, configuration, appSettings, logger,
                [new EagleSoapActionApplier(), .. (soapAuthAppliers ?? DefaultAppliers())])
     {
         _httpClientFactory = httpClientFactory;
+        _patchOperationContext = patchOperationContext;
         IntegrationMethod = IntegrationMethods.SOAPEagle;
     }
 
@@ -146,10 +150,69 @@ public class EagleSOAPIntegration : SOAPIntegration
 
         // Expand the <groups> repeat unit into one <group> per SCIM role. <groupName> is filled from
         // role.Display. placeholders are left for the ExecuteCustomLogicAsync (Logic App) enrichment step to fill.
-        payload = BuildGroupsFromRoles(payload, resource);
-     
+        var groupNames = GroupNamesFromRoles(resource);
+
+        // A disable that carries no roles (Entra unassign / block sends active=false without roles) must not
+        // strip the user's groups: REINSERT replaces them all, and Eagle rejects the empty set. Keep the
+        // user's current Eagle groups instead.
+        if (groupNames.Count == 0
+            && HasGroupsRepeatUnit(payload)
+            && HasReinsertProcessingOption(payload)
+            && IsExplicitDisable(resource))
+        {
+            groupNames = await GetCurrentEagleGroupNamesAsync(resource.Identifier, appConfig, cancellationToken);
+        }
+
+        payload = BuildGroups(payload, groupNames);
+
         EnsureAllPlaceholdersResolved(payload, appConfig.AppId, DeferredGroupPlaceholders);
-        return await Task.FromResult(payload);
+        return payload;
+    }
+
+    //True when the user is being disabled. A PATCH is applied to an empty user, so Active=false there only
+    //means "disable" when the PATCH sets active; outside a PATCH (PUT) the resource is the whole user.
+    private bool IsExplicitDisable(Core2EnterpriseUser resource)
+    {
+        if (resource.Active)
+            return false;
+
+        return _patchOperationContext is not { IsCaptured: true } context
+               || context.IsSet(nameof(Core2EnterpriseUser.Active));
+    }
+
+    //Group names currently assigned to the user in Eagle (Extract Service), for a disable without roles.
+    //Returns an empty list (payload keeps no groups, as before) when they cannot be determined.
+    private async Task<IReadOnlyList<string>> GetCurrentEagleGroupNamesAsync(
+        string? identifier, AppConfig appConfig, CancellationToken cancellationToken)
+    {
+        var getEndpoint = ResolveGetEndpoint(appConfig);
+        if (string.IsNullOrWhiteSpace(identifier) || string.IsNullOrWhiteSpace(getEndpoint))
+        {
+            Log.Warning(
+                "Eagle disable without roles: current groups not read (identifier or GET endpoint missing); sending no groups. AppId: {AppId}, userId: {UserId}",
+                appConfig.AppId, identifier ?? "(none)");
+            return [];
+        }
+
+        var json = await FetchEagleUserJsonAsync(getEndpoint, identifier, appConfig, cancellationToken);
+        _ = ParseEagleRestUserResponse(json, identifier)
+            ?? throw new HttpResponseException(HttpStatusCode.NotFound);
+        var groupNames = ParseEagleRestUserGroupNames(json);
+
+        if (groupNames.Count == 0)
+        {
+            Log.Warning(
+                "Eagle disable without roles: no current groups found in the Extract Service response; sending no groups. AppId: {AppId}, userId: {UserId}",
+                appConfig.AppId, identifier);
+        }
+        else
+        {
+            Log.Information(
+                "Eagle disable without roles: keeping the user's {GroupCount} current Eagle groups. AppId: {AppId}, userId: {UserId}",
+                groupNames.Count, appConfig.AppId, identifier);
+        }
+
+        return groupNames;
     }
 
     public override async Task<Core2EnterpriseUser?> ProvisionAsync(
@@ -286,6 +349,13 @@ public class EagleSOAPIntegration : SOAPIntegration
     protected virtual int DeleteVerifyMaxAttempts => 3;
     protected virtual int DeleteVerifyDelayMs => 2000;
 
+    //Extract Service (REST GET) endpoint: the first GET action step, else UserURIs[0].Get.
+    private static string? ResolveGetEndpoint(AppConfig appConfig) =>
+        appConfig.Actions?
+            .FirstOrDefault(a => a.ActionName == ActionNames.GET)?
+            .ActionSteps?.OrderBy(s => s.StepOrder).FirstOrDefault()?.EndPoint
+        ?? appConfig.UserURIs?.FirstOrDefault()?.Get?.ToString();
+
     //Polls the Extract Service until the user is absent (delete confirmed). Absence — HTTP 404 or an
     //envelope with no user record — surfaces as HttpResponseException(NotFound) from the REST fetch.
     //Deleting an already-absent user therefore reports success (idempotent). If no GET endpoint is
@@ -293,10 +363,7 @@ public class EagleSOAPIntegration : SOAPIntegration
     private async Task VerifyUserDeletedAsync(
         string identifier, AppConfig appConfig, string correlationId, CancellationToken cancellationToken)
     {
-        var getEndpoint = appConfig.Actions?
-                .FirstOrDefault(a => a.ActionName == ActionNames.GET)?
-                .ActionSteps?.OrderBy(s => s.StepOrder).FirstOrDefault()?.EndPoint
-            ?? appConfig.UserURIs?.FirstOrDefault()?.Get?.ToString();
+        var getEndpoint = ResolveGetEndpoint(appConfig);
 
         if (string.IsNullOrWhiteSpace(getEndpoint))
         {
@@ -501,12 +568,25 @@ public class EagleSOAPIntegration : SOAPIntegration
         }
     }
 
-    //Expands the single <group> template inside <groups> into one <group> per SCIM role.
-    //<groupName> is set from role.Display (falling back to role.Value); the metadata placeholders
-    //({{groupCode}}, {{centerCode}}, {{groupType}}, {{isPrimaryRole}}) are left for
-    //ExecuteCustomLogicAsync to fill per group. Roles with no name are skipped — a blank <groupName>
-    //would make Eagle assign every role in the centerCode (privilege escalation).
-    private static string BuildGroupsFromRoles(string payload, Core2EnterpriseUser resource)
+    //Group names from the SCIM roles: role.Display, falling back to role.Value. Roles with no name are
+    //skipped — a blank <groupName> would make Eagle assign every role in the centerCode (privilege escalation).
+    private static IReadOnlyList<string> GroupNamesFromRoles(Core2EnterpriseUser resource) =>
+        (resource.Roles ?? [])
+            .Select(role => string.IsNullOrWhiteSpace(role.Display) ? role.Value : role.Display)
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .ToList()!;
+
+    private static bool HasGroupsRepeatUnit(string payload)
+    {
+        var doc = new XmlDocument { XmlResolver = null };
+        doc.LoadXml(UnescapeXmlPayload(payload));
+        return doc.SelectSingleNode("//*[local-name()='groups']/*[local-name()='group']") != null;
+    }
+
+    //Expands the single <group> template inside <groups> into one <group> per group name, set in
+    //<groupName>; the metadata placeholders ({{groupCode}}, {{centerCode}}, {{groupType}}, {{isPrimaryRole}})
+    //are left for ExecuteCustomLogicAsync to fill per group.
+    private static string BuildGroups(string payload, IReadOnlyList<string> groupNames)
     {
         var doc = new XmlDocument { XmlResolver = null };
         doc.LoadXml(UnescapeXmlPayload(payload));
@@ -518,16 +598,10 @@ public class EagleSOAPIntegration : SOAPIntegration
             return payload; // no <groups>/<group> repeat unit — leave the payload untouched
         }
 
-        var roles = resource.Roles?.ToList() ?? [];
-
         groupsNode.RemoveAll();
 
-        foreach (var role in roles)
+        foreach (var groupName in groupNames)
         {
-            var groupName = string.IsNullOrWhiteSpace(role.Display) ? role.Value : role.Display;
-            if (string.IsNullOrWhiteSpace(groupName))
-                continue;
-
             var groupNode = templateGroup.CloneNode(deep: true);
             var nameNode = groupNode.SelectSingleNode("*[local-name()='groupName']");
             if (nameNode is not null)
@@ -545,17 +619,22 @@ public class EagleSOAPIntegration : SOAPIntegration
     //semantics, leaving revoked roles in place.
     private static void ValidateReinsertProcessingOption(string xmlPayload, string appId)
     {
-        var xmlDoc = new XmlDocument { XmlResolver = null };
-        xmlDoc.LoadXml(UnescapeXmlPayload(xmlPayload));
-
-        var node = xmlDoc.SelectSingleNode("//*[local-name()='processingOptions']");
-        if (node == null || node.InnerText.Trim() != "REINSERT")
+        if (!HasReinsertProcessingOption(xmlPayload))
         {
             throw new InvalidOperationException(
                 "Eagle REPLACE/UPDATE payload must contain <processingOptions>REINSERT</processingOptions>; " +
                 "without it Eagle merges instead of replacing and revoked roles are never removed. " +
                 $"Fix the ActionStep template. AppId: {appId}");
         }
+    }
+
+    private static bool HasReinsertProcessingOption(string xmlPayload)
+    {
+        var xmlDoc = new XmlDocument { XmlResolver = null };
+        xmlDoc.LoadXml(UnescapeXmlPayload(xmlPayload));
+
+        var node = xmlDoc.SelectSingleNode("//*[local-name()='processingOptions']");
+        return node != null && node.InnerText.Trim() == "REINSERT";
     }
 
     //Extracts user identifier from the outbound EML XML payload
@@ -578,6 +657,18 @@ public class EagleSOAPIntegration : SOAPIntegration
     //Issues HTTP GET to Eagle REST endpoint. Missing users throw HttpResponseException(NotFound) —
     //the only signal the SCIM ControllerTemplate maps to HTTP 404; any other exception surfaces as 500.
     private async Task<Core2EnterpriseUser> FetchEagleUserViaRestAsync(
+        string baseUrl,
+        string identifier,
+        AppConfig appConfig,
+        CancellationToken cancellationToken)
+    {
+        var json = await FetchEagleUserJsonAsync(baseUrl, identifier, appConfig, cancellationToken);
+        return ParseEagleRestUserResponse(json, identifier)
+            ?? throw new HttpResponseException(HttpStatusCode.NotFound);
+    }
+
+    //Raw Extract Service JSON for the user. HTTP 404 throws HttpResponseException(NotFound).
+    private async Task<string> FetchEagleUserJsonAsync(
         string baseUrl,
         string identifier,
         AppConfig appConfig,
@@ -624,10 +715,62 @@ public class EagleSOAPIntegration : SOAPIntegration
             throw new HttpResponseException(HttpStatusCode.NotFound);
         response.EnsureSuccessStatusCode();
 
-        var json = await response.Content.ReadAsStringAsync(cancellationToken);
-        return ParseEagleRestUserResponse(json, identifier)
-            ?? throw new HttpResponseException(HttpStatusCode.NotFound);
+        return await response.Content.ReadAsStringAsync(cancellationToken);
     }
+
+    //Group names of the user in an Extract Service response
+    //(userAdministrationTransactionMessage.userAdministrationTransaction[0].user.groups). Accepts the
+    //shapes EagleML JSON uses for a repeated element — "groups": [ {...} ], "groups": { "group": [ {...} ] }
+    //or a single object — and a groupName given as a string or as { "value": "..." }. Groups without a
+    //name are skipped (see GroupNamesFromRoles). Empty when the response carries no groups.
+    private static IReadOnlyList<string> ParseEagleRestUserGroupNames(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("userAdministrationTransactionMessage", out var message)
+                || !message.TryGetProperty("userAdministrationTransaction", out var transactions)
+                || transactions.ValueKind != JsonValueKind.Array
+                || transactions.GetArrayLength() == 0
+                || !transactions[0].TryGetProperty("user", out var user)
+                || !user.TryGetProperty("groups", out var groups))
+            {
+                return [];
+            }
+
+            if (groups.ValueKind == JsonValueKind.Object && groups.TryGetProperty("group", out var inner))
+                groups = inner;
+
+            List<JsonElement> groupElements = groups.ValueKind switch
+            {
+                JsonValueKind.Array => groups.EnumerateArray().ToList(),
+                JsonValueKind.Object => [groups],
+                _ => []
+            };
+
+            return groupElements
+                .Where(g => g.ValueKind == JsonValueKind.Object && g.TryGetProperty("groupName", out _))
+                .Select(g => ReadEagleJsonText(g.GetProperty("groupName")))
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Select(name => name!.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException($"Eagle REST response is not valid JSON. Response: {json}", ex);
+        }
+    }
+
+    private static string? ReadEagleJsonText(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => element.GetString(),
+        JsonValueKind.Object when element.TryGetProperty("value", out var value)
+                                  && value.ValueKind == JsonValueKind.String => value.GetString(),
+        _ => null
+    };
 
     //Maps Eagle REST JSON (userAdministrationTransactionMessage envelope) to Core2EnterpriseUser;
     //returns null when the envelope carries no user record (not found / not yet visible)
