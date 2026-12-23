@@ -1492,7 +1492,7 @@ public class EagleSOAPIntegrationTests
     }
 
     [Fact]
-    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_DoesNotReadEagle()
+    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_IsNotADisable_SoGroupsAreNotKept()
     {
         // Active=false here is only the default of the empty PATCH user, not a disable
         var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
@@ -1503,7 +1503,9 @@ public class EagleSOAPIntegrationTests
             new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
 
         Assert.Empty(GroupNamesIn(payload));
-        Assert.Empty(handler.Requests);
+        // Eagle is read once, for the current accountState only
+        Assert.Contains("<accountState>U</accountState>", payload);
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
@@ -1566,6 +1568,131 @@ public class EagleSOAPIntegrationTests
             sut.MapAndPreparePayloadAsync(
                 new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate)));
         Assert.Equal(HttpStatusCode.NotFound, ex.Response.StatusCode);
+    }
+
+    #endregion
+
+    #region PATCH without active keeps the current Eagle accountState
+
+    private static string CurrentStateJson(string accountStateJson) =>
+        "{\"userAdministrationTransactionMessage\":{\"userAdministrationTransaction\":[{\"user\":{" +
+        "\"userId\":\"A_ZULFAHMI\",\"accountState\":" + accountStateJson + "}}]}}";
+
+    [Theory]
+    [InlineData("\"U\"", "U")]
+    [InlineData("\"D\"", "D")]
+    [InlineData("{\"value\":\"U\"}", "U")]
+    public async Task MapAndPreparePayloadAsync_RolesOnlyPatch_KeepsCurrentEagleAccountState(string accountStateJson, string expected)
+    {
+        // Entra sends role changes as a separate PATCH without "active": Active is the empty user's default
+        // (false) and must not be sent as D
+        var handler = ExtractServiceReturning(CurrentStateJson(accountStateJson));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("roles"));
+        var resource = new Core2EnterpriseUser
+        {
+            Identifier = "A_ZULFAHMI",
+            Roles = new[] { new Role { Display = "DEFAULT" }, new Role { Display = "SUPER_USER_GROUP" } }
+        };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Contains($"<accountState>{expected}</accountState>", payload);
+        Assert.Equal(new[] { "DEFAULT", "SUPER_USER_GROUP" }, GroupNamesIn(payload));
+
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Contains("userid=A_ZULFAHMI", request.Uri!.Query);
+    }
+
+    [Theory]
+    [InlineData(true, "U")]
+    [InlineData(false, "D")]
+    public async Task MapAndPreparePayloadAsync_PatchWithActive_UsesActive_AndDoesNotReadEagleState(bool active, string expected)
+    {
+        var handler = ExtractServiceReturning(CurrentStateJson("\"L\""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active", "roles"));
+        var resource = new Core2EnterpriseUser
+        {
+            Identifier = "A_ZULFAHMI",
+            Active = active,
+            Roles = new[] { new Role { Display = "DEFAULT" } }
+        };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Contains($"<accountState>{expected}</accountState>", payload);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_NoPatch_UsesActive_AndDoesNotReadEagleState()
+    {
+        // PUT / create: the resource is the whole user
+        var handler = ExtractServiceReturning(CurrentStateJson("\"D\""));
+        var sut = CreateSut(handler);
+        var resource = new Core2EnterpriseUser
+        {
+            Identifier = "A_ZULFAHMI",
+            Active = true,
+            Roles = new[] { new Role { Display = "DEFAULT" } }
+        };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Contains("<accountState>U</accountState>", payload);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{"userAdministrationTransactionMessage":{"userAdministrationTransaction":[{"user":{"userId":"A_ZULFAHMI"}}]}}""")]
+    [InlineData("""{"userAdministrationTransactionMessage":{"userAdministrationTransaction":[{"user":{"userId":"A_ZULFAHMI","accountState":" "}}]}}""")]
+    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_WhenEagleHasNoAccountState_Throws(string json)
+    {
+        var sut = CreateSut(ExtractServiceReturning(json), patchContext: CapturedPatch("roles"));
+        var resource = new Core2EnterpriseUser
+        {
+            Identifier = "A_ZULFAHMI",
+            Roles = new[] { new Role { Display = "DEFAULT" } }
+        };
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            sut.MapAndPreparePayloadAsync(
+                new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate)));
+        Assert.Contains("accountState", ex.Message);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_WhenUserMissingInEagle_ThrowsNotFound()
+    {
+        var handler = new TestHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("roles"));
+        var resource = new Core2EnterpriseUser
+        {
+            Identifier = "A_ZULFAHMI",
+            Roles = new[] { new Role { Display = "DEFAULT" } }
+        };
+
+        var ex = await Assert.ThrowsAsync<HttpResponseException>(() =>
+            sut.MapAndPreparePayloadAsync(
+                new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate)));
+        Assert.Equal(HttpStatusCode.NotFound, ex.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_TemplateWithoutAccountState_DoesNotReadEagle()
+    {
+        var handler = ExtractServiceReturning(CurrentStateJson("\"U\""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("roles"));
+        var resource = new Core2EnterpriseUser { Identifier = "A_ZULFAHMI" };
+
+        await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(),
+            CreateActionStep(template: "<env><correlationId>{{CorrelationId}}</correlationId></env>"));
+
+        Assert.Empty(handler.Requests);
     }
 
     #endregion
