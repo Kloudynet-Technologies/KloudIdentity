@@ -144,8 +144,12 @@ public class EagleSOAPIntegration : SOAPIntegration
         var template = actionStep.Template
             ?? throw new InvalidOperationException($"ActionStep {actionStep.StepOrder} has no template. AppId: {appConfig.AppId}");
 
-        var injected = template.Replace("{{CorrelationId}}", Guid.NewGuid().ToString(), StringComparison.Ordinal)
-                               .Replace("{{accountState}}", resource.Active ? "U" : "D", StringComparison.Ordinal);
+        var injected = template.Replace("{{CorrelationId}}", Guid.NewGuid().ToString(), StringComparison.Ordinal);
+        if (injected.Contains(AccountStatePlaceholder, StringComparison.Ordinal))
+        {
+            var accountState = await ResolveAccountStateAsync(resource, appConfig, cancellationToken);
+            injected = injected.Replace(AccountStatePlaceholder, accountState, StringComparison.Ordinal);
+        }
         string payload = SOAPParserUtil<Core2EnterpriseUser>.BuildPayload(injected, schema, resource);
 
         // Expand the <groups> repeat unit into one <group> per SCIM role. <groupName> is filled from
@@ -169,6 +173,53 @@ public class EagleSOAPIntegration : SOAPIntegration
         return payload;
     }
 
+    private const string AccountStatePlaceholder = "{{accountState}}";
+
+    //accountState for the payload: from "active" (U / D), except for a PATCH that does not touch "active".
+    //UpdateUserV4 applies a PATCH to an empty user, so Active is false there even when the PATCH only
+    //changes other attributes (Entra sends role changes as a separate PATCH); sending D would disable an
+    //active user. Such a PATCH keeps the user's current Eagle accountState.
+    private async Task<string> ResolveAccountStateAsync(
+        Core2EnterpriseUser resource, AppConfig appConfig, CancellationToken cancellationToken)
+    {
+        if (_patchOperationContext is not { IsCaptured: true } context
+            || context.IsPatched(nameof(Core2EnterpriseUser.Active)))
+        {
+            return resource.Active ? "U" : "D";
+        }
+
+        var json = await FetchCurrentEagleUserJsonAsync(resource.Identifier, appConfig, cancellationToken)
+                   ?? throw new InvalidOperationException(
+                       "Eagle PATCH without 'active': the current accountState cannot be read (identifier or GET " +
+                       $"endpoint missing), and sending one would change the account status. AppId: {appConfig.AppId}");
+
+        var accountState = ParseEagleRestUserAccountState(json)
+                           ?? throw new InvalidOperationException(
+                               "Eagle PATCH without 'active': the Extract Service response has no accountState for " +
+                               $"user {resource.Identifier}, and sending one would change the account status. AppId: {appConfig.AppId}");
+
+        Log.Information(
+            "Eagle PATCH without active: keeping the current accountState {AccountState}. AppId: {AppId}, userId: {UserId}",
+            accountState, appConfig.AppId, resource.Identifier);
+
+        return accountState;
+    }
+
+    //Extract Service JSON of the user, or null when the identifier or the GET endpoint is missing.
+    //A user Eagle does not return throws HttpResponseException(NotFound).
+    private async Task<string?> FetchCurrentEagleUserJsonAsync(
+        string? identifier, AppConfig appConfig, CancellationToken cancellationToken)
+    {
+        var getEndpoint = ResolveGetEndpoint(appConfig);
+        if (string.IsNullOrWhiteSpace(identifier) || string.IsNullOrWhiteSpace(getEndpoint))
+            return null;
+
+        var json = await FetchEagleUserJsonAsync(getEndpoint, identifier, appConfig, cancellationToken);
+        _ = ParseEagleRestUserResponse(json, identifier)
+            ?? throw new HttpResponseException(HttpStatusCode.NotFound);
+        return json;
+    }
+
     //True when the user is being disabled. A PATCH is applied to an empty user, so Active=false there only
     //means "disable" when the PATCH sets active; outside a PATCH (PUT) the resource is the whole user.
     private bool IsExplicitDisable(Core2EnterpriseUser resource)
@@ -185,8 +236,8 @@ public class EagleSOAPIntegration : SOAPIntegration
     private async Task<IReadOnlyList<string>> GetCurrentEagleGroupNamesAsync(
         string? identifier, AppConfig appConfig, CancellationToken cancellationToken)
     {
-        var getEndpoint = ResolveGetEndpoint(appConfig);
-        if (string.IsNullOrWhiteSpace(identifier) || string.IsNullOrWhiteSpace(getEndpoint))
+        var json = await FetchCurrentEagleUserJsonAsync(identifier, appConfig, cancellationToken);
+        if (json is null)
         {
             Log.Warning(
                 "Eagle disable without roles: current groups not read (identifier or GET endpoint missing); sending no groups. AppId: {AppId}, userId: {UserId}",
@@ -194,9 +245,6 @@ public class EagleSOAPIntegration : SOAPIntegration
             return [];
         }
 
-        var json = await FetchEagleUserJsonAsync(getEndpoint, identifier, appConfig, cancellationToken);
-        _ = ParseEagleRestUserResponse(json, identifier)
-            ?? throw new HttpResponseException(HttpStatusCode.NotFound);
         var groupNames = ParseEagleRestUserGroupNames(json);
 
         if (groupNames.Count == 0)
@@ -757,6 +805,33 @@ public class EagleSOAPIntegration : SOAPIntegration
                 .Select(name => name!.Trim())
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException($"Eagle REST response is not valid JSON. Response: {json}", ex);
+        }
+    }
+
+    //accountState of the user in an Extract Service response (string or { "value": ... }); null when absent or blank.
+    private static string? ParseEagleRestUserAccountState(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("userAdministrationTransactionMessage", out var message)
+                || !message.TryGetProperty("userAdministrationTransaction", out var transactions)
+                || transactions.ValueKind != JsonValueKind.Array
+                || transactions.GetArrayLength() == 0
+                || !transactions[0].TryGetProperty("user", out var user)
+                || !user.TryGetProperty("accountState", out var accountState))
+            {
+                return null;
+            }
+
+            var value = ReadEagleJsonText(accountState)?.Trim();
+            return string.IsNullOrEmpty(value) ? null : value;
         }
         catch (JsonException ex)
         {
