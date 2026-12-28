@@ -42,4 +42,22 @@ public class AppConstant
     public const string AsnbKioskGroupIdFieldName = "groupID";
 
     #endregion
+
+    #region FATCA Integration
+
+    // User payload / record fields
+    public const string FatcaUsernameFieldName = "username";
+    public const string FatcaRolesFieldName = "roles";
+    public const string FatcaIsActiveFieldName = "isActive";
+
+    // Values of "action" (initiateUserUpdateRequest body) and of the last path segment
+    // (initiateUserAccessRequest/{username}/{action})
+    public const string FatcaActionUpdateUser = "UPDATE_USER";
+    public const string FatcaActionUpdateUserRole = "UPDATE_USER_ROLE";
+    public const string FatcaActionDisableUser = "DISABLE_USER";
+    public const string FatcaActionEnableUser = "ENABLE_USER";
+    public const string FatcaActionDeleteUser = "DELETE_USER";
+
+    #endregion
+
 }
