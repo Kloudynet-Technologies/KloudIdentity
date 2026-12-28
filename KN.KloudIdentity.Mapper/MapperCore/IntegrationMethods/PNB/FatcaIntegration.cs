@@ -220,7 +220,7 @@ public class FatcaIntegration : RESTIntegrationV4
             Log.Warning(
                 "[FatcaIntegration] No Identifier row on CREATE step {StepOrder}; reading data.username from the reply. AppId: {AppId}, CorrelationID: {CorrelationID}",
                 createStep.StepOrder, appConfig.AppId, correlationId);
-            id = reply.SelectToken($"{AppConstant.FatcaDataFieldName}.{AppConstant.FatcaUsernameFieldName}")
+            id = reply.SelectToken($"data.{AppConstant.FatcaUsernameFieldName}")
                 ?.Value<string>();
         }
 
@@ -403,7 +403,7 @@ public class FatcaIntegration : RESTIntegrationV4
 
         var reply = EnsureFatcaSuccess(responseBody, "getUsers", appConfig, correlationId);
 
-        var match = (reply[AppConstant.FatcaDataFieldName] as JArray)?
+        var match = (reply["data"] as JArray)?
             .OfType<JObject>()
             .FirstOrDefault(u => IsSameUsername(u, requested));
 
@@ -600,7 +600,7 @@ public class FatcaIntegration : RESTIntegrationV4
         };
 
         var endpoint = actionStep.EndPoint.Replace("{0}", Uri.EscapeDataString(identifier), StringComparison.Ordinal);
-        var operation = body.Value<string>(AppConstant.FatcaActionFieldName) ?? $"step {actionStep.StepOrder}";
+        var operation = body.Value<string>("action") ?? $"step {actionStep.StepOrder}";
 
         var client = await CreateHttpClientAsync(appConfig, SCIMDirections.Outbound, cancellationToken);
         var content = PrepareHttpContent(body, GetContentType(appConfig.AppId));
@@ -690,12 +690,12 @@ public class FatcaIntegration : RESTIntegrationV4
 
         var body = new JObject
         {
-            [AppConstant.FatcaAgentCodeFieldName] = user[AppConstant.FatcaAgentCodeFieldName]?.DeepClone(),
-            [AppConstant.FatcaBranchIdFieldName] = user[AppConstant.FatcaBranchIdFieldName]?.DeepClone()
+            ["agentCode"] = user["agentCode"]?.DeepClone(),
+            ["branchId"] = user["branchId"]?.DeepClone()
         };
 
-        if (string.IsNullOrWhiteSpace(body.Value<string>(AppConstant.FatcaAgentCodeFieldName))
-            || string.IsNullOrWhiteSpace(body.Value<string>(AppConstant.FatcaBranchIdFieldName)))
+        if (string.IsNullOrWhiteSpace(body.Value<string>("agentCode"))
+            || string.IsNullOrWhiteSpace(body.Value<string>("branchId")))
         {
             Log.Warning(
                 "[FatcaIntegration] FATCA user {Username} has no agentCode or branchId; sending {Action} with the values it has. AppId: {AppId}, CorrelationID: {CorrelationID}",
@@ -797,8 +797,8 @@ public class FatcaIntegration : RESTIntegrationV4
             throw new InvalidOperationException($"FATCA {operation} reply was not valid JSON.", ex);
         }
 
-        var message = reply.Value<string>(AppConstant.FatcaMessageFieldName) ?? "No message";
-        var status = reply[AppConstant.FatcaStatusFieldName];
+        var message = reply.Value<string>("message") ?? "No message";
+        var status = reply["status"];
 
         if (status is not { Type: JTokenType.Boolean } || !status.Value<bool>())
         {
@@ -808,8 +808,8 @@ public class FatcaIntegration : RESTIntegrationV4
             throw new HttpRequestException($"FATCA {operation} failed: {message}");
         }
 
-        if (reply[AppConstant.FatcaDataFieldName] is JObject data
-            && data[AppConstant.FatcaKeycloakStatusFieldName] is { Type: JTokenType.Boolean } keycloakStatus
+        if (reply["data"] is JObject data
+            && data["keycloakStatus"] is { Type: JTokenType.Boolean } keycloakStatus
             && !keycloakStatus.Value<bool>())
         {
             Log.Error(

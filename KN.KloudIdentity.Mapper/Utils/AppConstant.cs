@@ -48,16 +48,7 @@ public class AppConstant
     // User payload / record fields
     public const string FatcaUsernameFieldName = "username";
     public const string FatcaRolesFieldName = "roles";
-    public const string FatcaActionFieldName = "action";
-    public const string FatcaAgentCodeFieldName = "agentCode";
-    public const string FatcaBranchIdFieldName = "branchId";
     public const string FatcaIsActiveFieldName = "isActive";
-
-    // Reply envelope: { status, data, timestamp, message }
-    public const string FatcaDataFieldName = "data";
-    public const string FatcaStatusFieldName = "status";
-    public const string FatcaKeycloakStatusFieldName = "keycloakStatus";
-    public const string FatcaMessageFieldName = "message";
 
     // Values of "action" (initiateUserUpdateRequest body) and of the last path segment
     // (initiateUserAccessRequest/{username}/{action})
@@ -68,4 +59,5 @@ public class AppConstant
     public const string FatcaActionDeleteUser = "DELETE_USER";
 
     #endregion
+
 }
