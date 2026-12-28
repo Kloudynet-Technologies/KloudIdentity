@@ -45,8 +45,8 @@ public class FatcaIntegration : RESTIntegrationV4
     // Per-request cache of the FATCA user record, so getUsers is called at most once per request.
     private JObject? _fatcaUser;
 
-    // UpdateUserV4 calls UpdateAsync once per EDIT step: access (active) is handled on the first call only,
-    // and after a disable the remaining EDIT steps are skipped.
+    // UpdateUserV4 calls UpdateAsync once per EDIT step: access (active) is handled on the first call that
+    // succeeds (a failed attempt is retried by the next step), and after a disable the remaining EDIT steps are skipped.
     private bool _accessHandled;
     private bool _skipRemainingEditSteps;
 
@@ -208,8 +208,6 @@ public class FatcaIntegration : RESTIntegrationV4
     {
         var reply = await SendFatcaAsync(payload, username, appConfig, createStep, correlationId, cancellationToken);
 
-        // A mapped Identifier row is used as configured. Without one, data.username is read directly: the shared
-        // fallback in GetIDValue would find data.id, which is FATCA's request record id, not the user.
         string? id;
         var identifierRow = (createStep.UserAttributeSchemas ?? []).FirstOrDefault(IsIdentifierRow);
         if (identifierRow != null)
@@ -225,10 +223,10 @@ public class FatcaIntegration : RESTIntegrationV4
                 ?.Value<string>();
         }
 
-        if (string.IsNullOrWhiteSpace(id))
+          if (string.IsNullOrWhiteSpace(id))
             throw new InvalidOperationException(
                 $"FATCA CREATE_USER reply has no username for the new user. AppId: {appConfig.AppId}");
-
+                
         Log.Information(
             "[FatcaIntegration] User created in FATCA. Identifier: {Identifier}, AppId: {AppId}, CorrelationID: {CorrelationID}",
             id, appConfig.AppId, correlationId);
@@ -304,7 +302,18 @@ public class FatcaIntegration : RESTIntegrationV4
 
             body[AppConstant.FatcaUsernameFieldName] = existingUsername;
 
-            await SendFatcaAsync(body, existingUsername, appConfig, editStep, correlationId, cancellationToken);
+            // Same optional-step handling as UpdateUserV4 / CreateUserV4: an optional step's failure is logged and the
+            // remaining steps still run; a mandatory step's failure aborts the create.
+            try
+            {
+                await SendFatcaAsync(body, existingUsername, appConfig, editStep, correlationId, cancellationToken);
+            }
+            catch (Exception ex) when (editStep.IsMandatory == false)
+            {
+                Log.Warning(ex,
+                    "[FatcaIntegration] Optional EDIT step {StepOrder} failed for existing user {Username} and was skipped. AppId: {AppId}, CorrelationID: {CorrelationID}",
+                    editStep.StepOrder, existingUsername, appConfig.AppId, correlationId);
+            }
         }
 
         _existingUserHandled = true;
@@ -469,8 +478,18 @@ public class FatcaIntegration : RESTIntegrationV4
 
         if (!_accessHandled)
         {
-            _accessHandled = true;
-            await HandleAccessAsync(resource, appConfig, correlationId, cancellationToken);
+            // Marked handled only once it succeeds: UpdateUserV4 swallows a failure of an optional step and goes on,
+            // so the next EDIT step retries the access change and, if mandatory, propagates its error.
+            try
+            {
+                await HandleAccessAsync(resource, appConfig, correlationId, cancellationToken);
+                _accessHandled = true;
+            }
+            catch
+            {
+                _skipRemainingEditSteps = false;
+                throw;
+            }
         }
 
         if (_skipRemainingEditSteps)
@@ -536,6 +555,42 @@ public class FatcaIntegration : RESTIntegrationV4
     }
 
     /// <summary>
+    /// SCIM PUT (ReplaceUserV4, once per EDIT step). The base implementation checks only the HTTP status, so a FATCA
+    /// HTTP 200 with <c>status:false</c> or <c>data.keycloakStatus:false</c> was reported as a successful replace;
+    /// <see cref="SendFatcaAsync"/> checks both. As in <see cref="UpdateAsync"/>, the body carries the username
+    /// Entra holds as the identifier.
+    /// </summary>
+    public override async Task<Core2EnterpriseUser> ReplaceAsync(
+        dynamic payload,
+        Core2EnterpriseUser resource,
+        string appId,
+        AppConfig appConfig,
+        ActionStep actionStep,
+        string correlationId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(actionStep);
+        ArgumentException.ThrowIfNullOrWhiteSpace(actionStep.EndPoint);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resource.Identifier);
+
+        // Copy first: the caller's payload object is left unchanged.
+        JObject source = payload as JObject ?? JObject.FromObject((object)payload);
+        var body = (JObject)source.DeepClone();
+        body[AppConstant.FatcaUsernameFieldName] = resource.Identifier;
+
+        await SendFatcaAsync(body, resource.Identifier, appConfig, actionStep, correlationId, cancellationToken);
+
+        _ = CreateLogAsync(appConfig.AppId,
+            $"Replace User (Step {actionStep.StepOrder})",
+            $"User replaced successfully for the id {resource.Identifier}",
+            LogType.Edit,
+            LogSeverities.Information,
+            correlationId);
+
+        return resource;
+    }
+
+    /// <summary>
     /// Applies a PATCH of <c>active</c>: disable (soft delete / unassign) or enable (reassign), each only when
     /// FATCA has the user in the other state, so repeated syncs do not call FATCA again. Uses
     /// <see cref="IPatchOperationContext.IsSet"/>: <see cref="Core2EnterpriseUser.Active"/> alone is false
@@ -556,19 +611,20 @@ public class FatcaIntegration : RESTIntegrationV4
 
         if (!resource.Active)
         {
-            // Every EDIT step is skipped once the user is disabled, whether or not FATCA had to be called.
-            _skipRemainingEditSteps = true;
-
+            // Every EDIT step is skipped once the user is inactive in FATCA, whether or not FATCA had to be called.
+            // Set only after DISABLE_USER succeeds, so a failed disable is never reported as done.
             if (isActive == false)
             {
                 Log.Information(
                     "[FatcaIntegration] User {Identifier} is already inactive in FATCA; DISABLE_USER not sent. AppId: {AppId}, CorrelationID: {CorrelationID}",
                     resource.Identifier, appConfig.AppId, correlationId);
+                _skipRemainingEditSteps = true;
                 return;
             }
 
             await ChangeAccessAsync(resource.Identifier, AppConstant.FatcaActionDisableUser, appConfig, correlationId,
                 cancellationToken: cancellationToken);
+            _skipRemainingEditSteps = true;
             return;
         }
 

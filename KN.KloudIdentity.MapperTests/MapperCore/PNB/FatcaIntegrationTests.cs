@@ -692,6 +692,96 @@ public class FatcaIntegrationTests
         Assert.Equal(new[] { "getUsers", "testuser6/DISABLE_USER" }, Calls(sent));
     }
 
+    /// <summary>
+    /// Runs both EDIT steps like UpdateUserV4 with step 1 optional: its exception is swallowed and step 2 runs.
+    /// Returns step 2's exception, if any.
+    /// </summary>
+    private static async Task<Exception?> RunUpdateWithOptionalFirstStepAsync(FatcaIntegration sut,
+        Core2EnterpriseUser user)
+    {
+        var appConfig = AppConfig();
+        try
+        {
+            var payload1 = await sut.MapAndPreparePayloadAsync(UpdateUserStep.UserAttributeSchemas!.ToList(), user, appConfig);
+            await sut.UpdateAsync(payload1, user, FatcaAppId, appConfig, UpdateUserStep, "corr-1");
+        }
+        catch (Exception)
+        {
+            // IsMandatory == false: UpdateUserV4 logs a warning and goes on.
+        }
+
+        var payload2 = await sut.MapAndPreparePayloadAsync(UpdateRoleStep.UserAttributeSchemas!.ToList(), user, appConfig);
+        return await Record.ExceptionAsync(
+            () => sut.UpdateAsync(payload2, user, FatcaAppId, appConfig, UpdateRoleStep, "corr-1"));
+    }
+
+    [Fact]
+    public async Task Update_DisableFailsOnOptionalStep_NextStepRetriesAndPropagates()
+    {
+        var context = new PatchOperationContext();
+        Patch(context, (OperationName.Replace, "active"));
+        var sut = CreateSut(out var sent, request => request.Url.EndsWith("/DISABLE_USER")
+            ? Json(HttpStatusCode.InternalServerError, "down")
+            : UpdateReplies(isActive: true)(request), patchContext: context);
+
+        var ex = await RunUpdateWithOptionalFirstStepAsync(sut, PatchedUser(active: false));
+
+        // Not reported as done: step 2 sends DISABLE_USER again and its failure reaches UpdateUserV4.
+        Assert.NotNull(ex);
+        Assert.Equal(new[] { "getUsers", "testuser6/DISABLE_USER", "testuser6/DISABLE_USER" }, Calls(sent));
+    }
+
+    [Fact]
+    public async Task Update_DisableFailsOnce_RetrySucceeds_RemainingStepsSkipped()
+    {
+        var context = new PatchOperationContext();
+        Patch(context, (OperationName.Replace, "active"));
+        var disableCalls = 0;
+        var sut = CreateSut(out var sent, request => request.Url.EndsWith("/DISABLE_USER") && ++disableCalls == 1
+            ? Json(HttpStatusCode.InternalServerError, "down")
+            : UpdateReplies(isActive: true)(request), patchContext: context);
+
+        var ex = await RunUpdateWithOptionalFirstStepAsync(sut, PatchedUser(active: false));
+
+        Assert.Null(ex);
+        Assert.Equal(new[] { "getUsers", "testuser6/DISABLE_USER", "testuser6/DISABLE_USER" }, Calls(sent));
+    }
+
+    [Theory]
+    [InlineData("""{"status":false,"data":null,"message":"Invalid branch"}""")]
+    [InlineData("""{"status":true,"data":{"keycloakStatus":false},"message":"Successful"}""")]
+    public async Task Replace_Http200WithFatcaFailure_Throws(string reply)
+    {
+        // The inherited ReplaceAsync checked only the HTTP status and reported this as success.
+        var sut = CreateSut(out var sent, _ => Json(HttpStatusCode.OK, reply));
+        var user = PatchedUser(givenName: "Changed");
+        var payload = await sut.MapAndPreparePayloadAsync(UpdateUserStep.UserAttributeSchemas!.ToList(), user, AppConfig());
+
+        await Assert.ThrowsAsync<HttpRequestException>(
+            () => sut.ReplaceAsync(payload, user, FatcaAppId, AppConfig(), UpdateUserStep, "corr-1"));
+        Assert.Single(sent);
+    }
+
+    [Fact]
+    public async Task Replace_Success_SendsStepBodyWithStoredUsername()
+    {
+        var sut = CreateSut(out var sent, UpdateReplies());
+        var user = PatchedUser(givenName: "Changed");
+        var payload = (JObject)await sut.MapAndPreparePayloadAsync(UpdateUserStep.UserAttributeSchemas!.ToList(), user, AppConfig());
+        payload["username"] = "fatcauat.user6@kloudynet.com";
+
+        var result = await sut.ReplaceAsync(payload, user, FatcaAppId, AppConfig(), UpdateUserStep, "corr-1");
+
+        Assert.Same(user, result);
+        var request = Assert.Single(sent);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        var body = JObject.Parse(request.Body!);
+        Assert.Equal("UPDATE_USER", body.Value<string>("action"));
+        Assert.Equal("testuser6", body.Value<string>("username"));
+        Assert.Equal("Changed", body.Value<string>("firstName"));
+        Assert.Equal("fatcauat.user6@kloudynet.com", payload.Value<string>("username")); // caller's payload unchanged
+    }
+
     [Fact]
     public async Task Update_ActiveFalse_UserAlreadyInactive_SendsNoDisable()
     {
@@ -903,6 +993,102 @@ public class FatcaIntegrationTests
             AppConfig(createStep: CreateStepWithoutIdentifierRow));
 
         Assert.Equal("testuser6", result!.Identifier);
+    }
+
+    [Theory]
+    [InlineData("identifier")]
+    [InlineData("IDENTIFIER")]
+    [InlineData(" Identifier ")]
+    public async Task Create_IdentifierRowSourceInAnyCase_ReadsMappedPath_NotRequestId(string source)
+    {
+        // GetIDValue matches the source "Identifier" exactly; a row it misses would fall back to data.id (2389).
+        var sut = CreateSut(out var sent, CreateReplies());
+
+        var result = await RunCreateAsync(sut, User("testuser6", "FATCA_ROLE_TELLER"),
+            AppConfig(createStep: CreateStepWithIdentifierRow(Row("data.username", source))));
+
+        Assert.Equal("testuser6", result!.Identifier);
+        Assert.False(JObject.Parse(sent[1].Body!).ContainsKey("data.username"));
+    }
+
+    [Fact]
+    public async Task Create_MappedIdentifierPathMissingInReply_Throws_WithoutFallingBackToRequestId()
+    {
+        var sut = CreateSut(out _, CreateReplies());
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => RunCreateAsync(sut,
+            User("testuser6", "FATCA_ROLE_TELLER"),
+            AppConfig(createStep: CreateStepWithIdentifierRow(Row("data.login", "identifier")))));
+
+        Assert.Contains("no username", ex.Message);
+        Assert.DoesNotContain("2389", ex.Message);
+    }
+
+    private static ActionStep CreateStepWithIdentifierRow(AttributeSchema identifierRow) => new()
+    {
+        StepOrder = 1,
+        HttpVerb = HttpVerbs.POST,
+        EndPoint = UpdateEndpoint,
+        UserAttributeSchemas = CreateStepWithoutIdentifierRow.UserAttributeSchemas!.Append(identifierRow).ToList()
+    };
+
+    /// <summary>AppConfig whose first EDIT step (UPDATE_USER) has the given IsMandatory.</summary>
+    private static AppConfig AppConfigWithUpdateUserStep(bool isMandatory)
+    {
+        var appConfig = AppConfig();
+        var updateUserStep = new ActionStep
+        {
+            StepOrder = UpdateUserStep.StepOrder,
+            HttpVerb = UpdateUserStep.HttpVerb,
+            EndPoint = UpdateUserStep.EndPoint,
+            IsMandatory = isMandatory,
+            UserAttributeSchemas = UpdateUserStep.UserAttributeSchemas
+        };
+        var edit = appConfig.Actions!.Single(a => a.ActionName == ActionNames.EDIT);
+        var actions = appConfig.Actions!.ToList();
+        actions[actions.IndexOf(edit)] = new Mapper.Domain.Application.Action
+        {
+            AppId = FatcaAppId,
+            ActionName = ActionNames.EDIT,
+            ActionTarget = ActionTargets.USER,
+            ActionSteps = new List<ActionStep> { updateUserStep, UpdateRoleStep }
+        };
+        return new AppConfig
+        {
+            AppId = appConfig.AppId,
+            AuthenticationDetails = appConfig.AuthenticationDetails,
+            IntegrationMethodOutbound = appConfig.IntegrationMethodOutbound,
+            Actions = actions
+        };
+    }
+
+    /// <summary>CreateReplies, except UPDATE_USER fails as a FATCA business error (HTTP 200, status:false).</summary>
+    private static Func<SentRequest, HttpResponseMessage> CreateRepliesWithFailingUpdateUser(params string[] existing) =>
+        request => request.Url == UpdateEndpoint
+                   && JObject.Parse(request.Body!).Value<string>("action") == "UPDATE_USER"
+            ? Json(HttpStatusCode.OK, """{"status":false,"data":null,"message":"Invalid branch"}""")
+            : CreateReplies(true, existing)(request);
+
+    [Fact]
+    public async Task Create_ExistingUser_OptionalEditStepFails_IsSkipped_AndLaterStepsRun()
+    {
+        var sut = CreateSut(out var sent, CreateRepliesWithFailingUpdateUser("testuser6"));
+
+        var result = await RunCreateAsync(sut, User("testuser6", "FATCA_ROLE_TELLER"),
+            AppConfigWithUpdateUserStep(isMandatory: false));
+
+        Assert.Equal("testuser6", result!.Identifier);
+        Assert.Equal(new[] { "getUsers", "UPDATE_USER", "UPDATE_USER_ROLE" }, Calls(sent));
+    }
+
+    [Fact]
+    public async Task Create_ExistingUser_MandatoryEditStepFails_Throws()
+    {
+        var sut = CreateSut(out var sent, CreateRepliesWithFailingUpdateUser("testuser6"));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => RunCreateAsync(sut,
+            User("testuser6", "FATCA_ROLE_TELLER"), AppConfigWithUpdateUserStep(isMandatory: true)));
+        Assert.Equal(new[] { "getUsers", "UPDATE_USER" }, Calls(sent));
     }
 
     [Fact]
