@@ -346,9 +346,10 @@ public class FatcaIntegration : RESTIntegrationV4
 
         return new Core2EnterpriseUser
         {
-            // The identifier Entra holds is kept as is; the match itself ignores case.
+   
             Identifier = identifier,
-            UserName = user.Value<string>(AppConstant.FatcaUsernameFieldName) ?? identifier
+            UserName = user.Value<string>(AppConstant.FatcaUsernameFieldName) ?? identifier,       
+            Active = user[AppConstant.FatcaIsActiveFieldName] is not { Type: JTokenType.Boolean } isActive || isActive.Value<bool>()
         };
     }
 

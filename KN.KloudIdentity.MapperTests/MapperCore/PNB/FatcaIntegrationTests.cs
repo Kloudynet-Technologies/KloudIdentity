@@ -359,6 +359,22 @@ public class FatcaIntegrationTests
         Assert.Equal("TestUser6", JObject.Parse(request.Body!).Value<string>("username"));
     }
 
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", false)]
+    [InlineData("null", true)]
+    public async Task GetAsync_ReportsActiveFromFatcaIsActive(string isActive, bool expected)
+    {
+        // Entra sends active in the PATCH only when it differs from what GET reported; a disabled user
+        // reported as inactive by default never received active=false.
+        var reply = $$"""{"status":true,"data":[{"username":"testuser6","isActive":{{isActive}}}],"message":"Successful"}""";
+        var sut = CreateSut(out _, _ => Json(HttpStatusCode.OK, reply));
+
+        var user = await sut.GetAsync("testuser6", AppConfig(), GetStep(), "corr-1");
+
+        Assert.Equal(expected, user.Active);
+    }
+
     [Fact]
     public async Task GetAsync_OnlyPartialMatch_ThrowsNotFound()
     {
