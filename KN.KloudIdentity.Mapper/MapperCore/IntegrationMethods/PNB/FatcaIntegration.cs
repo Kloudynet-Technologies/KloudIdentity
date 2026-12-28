@@ -211,9 +211,10 @@ public class FatcaIntegration : RESTIntegrationV4
         // A mapped Identifier row is used as configured. Without one, data.username is read directly: the shared
         // fallback in GetIDValue would find data.id, which is FATCA's request record id, not the user.
         string? id;
-        if ((createStep.UserAttributeSchemas ?? []).Any(IsIdentifierRow))
+        var identifierRow = (createStep.UserAttributeSchemas ?? []).FirstOrDefault(IsIdentifierRow);
+        if (identifierRow != null)
         {
-            id = (string?)GetIDValue(reply, createStep, appConfig, correlationId);
+            id = reply.SelectToken(GetDestinationName(identifierRow))?.ToString();
         }
         else
         {
