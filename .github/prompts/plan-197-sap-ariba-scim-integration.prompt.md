@@ -44,9 +44,9 @@ No drift from the LLD's ⑤ anchors.
 | Connector auth (SAP-00a) | `KN.KloudIdentity.Mapper.Domain/Authentication/AuthenticationMethods.cs` (`SAPAriba = 11`), new `SAPAribaAuthentication.cs`; new `KN.KloudIdentity.Mapper/Auth/SAPAribaAuthStrategy.cs`, `IAribaTokenInvalidator.cs`; one branch in `Utils/HttpClientExtensions.cs`; `Utils/AppConstant.cs` new `#region SAP Ariba Integration` (all Ariba constants); `Utils/ServiceExtension.cs` `AddSapAribaAuthentication()` |
 | Portal (SAP-00b) | `KN.KI.Domain/Authentication/Entities/AuthenticationMethods.cs` (`SAPAriba = 11`), new `SAPAribaAuthentication.cs`; `KN.KI.Application/Authentication/…` new DTO, endpoint rules, validators, `CreateSAPAribaAuthCommandV2` + handler, `SAPAribaAuthStrategy`, `GetSAPAribaAuthQueryV2` + handler + result; one case each in `AuthenticationStrategyFactory`, `GetAuthenticationFlowQueryHandler`, `AuthenticationFlowStepDtoValidator`; one guard in `EditIntegrationMethodURIsCommandHandler`; `KN.KI.Infrastructure/…` new repository + interface, `SAPAribaAuthConfiguration`, `KNContext` DbSet, DI line, migration `Add_SAPAriba_Authentication` |
 | UI (SAP-00c) | `src/features/applications/types.ts`, `credentials/types.ts`, `credentials/authMethods.ts`, `applications/outbound/types.ts`, `outbound/methods/RestAuthStepFields.tsx` (`AuthenticationMethodTab.tsx` picks it up unchanged) |
-| Users (SAP-01–03) | new `KN.KloudIdentity.Mapper/MapperCore/IntegrationMethods/PNB/SAPAribaRequestSender.cs`, `SAPAribaScimPayloadBuilder.cs`, `SAPAribaIntegration.cs`; `ServiceExtension.cs` registrations; `Microsoft.SCIM.WebHostSample/appsettings.json` `AppIdToIntegration` |
-| Group assignment steps (SAP-02 / SAP-03) | inside `SAPAribaIntegration.cs` (`ProvisionAsync` / `UpdateAsync` group-step branch) and `SAPAribaScimPayloadBuilder.cs` (`BuildMemberPatch`, group-step keys); no group class, no provider change |
-| Connector tests | new `KN.KloudIdentity.MapperTests/Auth/SerilogCapture.cs`, `Auth/SAPAribaAuthStrategyTests.cs`, `Utils/HttpClientExtensionsTests.cs`, `MapperCore/PNB/SAPAribaTestHttp.cs`, `SAPAribaScimPayloadBuilderTests.cs`, `SAPAribaIntegrationTests.cs`, `SAPAribaGroupStepTests.cs` |
+| Users (SAP-01–03) | new `KN.KloudIdentity.Mapper/MapperCore/IntegrationMethods/PNB/SAPAribaRequestSender.cs`, `SAPAribaIntegration.cs` (builds its own SCIM bodies; no separate payload class); `ServiceExtension.cs` registrations; `Microsoft.SCIM.WebHostSample/appsettings.json` `AppIdToIntegration` |
+| Group assignment steps (SAP-02 / SAP-03) | inside `SAPAribaIntegration.cs` (`ProvisionAsync` / `UpdateAsync` group-step branch) (`BuildMemberPatch`, group-step keys); no group class, no provider change |
+| Connector tests | new `KN.KloudIdentity.MapperTests/Auth/SerilogCapture.cs`, `Auth/SAPAribaAuthStrategyTests.cs`, `Utils/HttpClientExtensionsTests.cs`, `MapperCore/PNB/SAPAribaTestHttp.cs`, `SAPAribaPayloadTests.cs`, `SAPAribaIntegrationTests.cs`, `SAPAribaGroupStepTests.cs` |
 | Portal / UI tests | `KN.KI.UnitTests/Application/Authentication/Commands/V2/CreateSAPAribaAuthCommandV2HandlerTests.cs`, `…/Queries/V2/GetSAPAribaAuthQueryV2HandlerTests.cs`; UI `src/features/credentials/authMethods.sapAriba.test.ts` |
 | Delivery | Each repo's work is its own PR (LLD ⑮). Deploy order Mgt-Portal → UI → connector. Wave 1 ships users with their group assignment steps; Wave 3 configures and tests the realms |
 
@@ -85,7 +85,7 @@ The Portal stores the step like every other method: its own entity and table, th
   - builds the client from the auth flow (Bearer + `x-anId` + `apiKey`);
   - adds the fixed `Accept: application/scim+json` (D18);
   - on a 401, evicts the token, builds a new client and retries once (D3).
-- **Mapping.** It supplies flat values under plain Ariba names (D4); `SAPAribaScimPayloadBuilder` turns them into:
+- **Mapping.** It supplies flat values under plain Ariba names (D4); its `MapAndPreparePayloadAsync` override and static payload helpers in the same class turn them into:
   - the SCIM user (schemas, nested `name`, one work email with `primary`, phone types work / fax, the colon URN extension blocks);
   - the PatchOp: only attributes `IPatchOperationContext` reports as patched (D6), never removing `userName`, `active` or the only email (D20).
 - **Deprovision (D7, Kiosk behaviour).**
@@ -290,7 +290,7 @@ SAPAribaRequestSender  CreateClientAsync(appConfig) · SendAsync(appConfig, buil
 
 #### Phase 8: SAP-02 — user body, content type, create
 - **Logic:**
-  - **`SAPAribaScimPayloadBuilder.BuildUser`:** D4 shape; empty values left out; `active` boolean (true when not mapped); extension schemas added only when their value exists; colon URN keys written verbatim.
+  - **`SAPAribaIntegration.BuildUser`** (static helper of the `MapAndPreparePayloadAsync` override): D4 shape; empty values left out; `active` boolean (true when not mapped); extension schemas added only when their value exists; colon URN keys written verbatim.
   - **`MapAndPreparePayloadAsync`:** base mapper → `BuildUser`.
   - **`ProvisionAsync`:**
     - requires `userName` and a POST step;
@@ -314,7 +314,7 @@ SAPAribaRequestSender  CreateClientAsync(appConfig) · SendAsync(appConfig, buil
 
 #### Phase 10: SAP-02 / SAP-03 — group assignment steps
 - **Logic:**
-  - **Builder:** keys `assignGroupId`, `removeGroupId`; `IsGroupStep(flat)`; `BuildMemberPatch(op, userName)` = PatchOp `{op, path: "members", value: [{type: "User", value: userName}]}`; `BuildGroupStep(flat)` = `{ op, groupId, userName }` (internal, never sent).
+  - **Payload helpers (in `SAPAribaIntegration`):** keys `assignGroupId`, `removeGroupId`; `IsGroupStep(flat)`; `BuildMemberPatch(op, userName)` = PatchOp `{op, path: "members", value: [{type: "User", value: userName}]}`; `BuildGroupStep(flat)` = `{ op, groupId, userName }` (internal, never sent).
   - **`MapAndPreparePayloadAsync`:** a group step returns `BuildGroupStep`; every other step returns `BuildUser` (unchanged).
   - **`ProvisionAsync`:** a group step on CREATE (step 2) → `PATCH {endpoint with groupId double-encoded}` add; returns null, so the identifier from step 1 is kept.
   - **`UpdateAsync`:** a group step on EDIT (step 2 add, step 3 remove) → runs only when a Direct row of the step is patched (not captured → when the group id has a value); then the same PATCH.
@@ -377,7 +377,7 @@ SAPAribaRequestSender  CreateClientAsync(appConfig) · SendAsync(appConfig, buil
 | Portal enum, entity, table + migration, repository, DTO, rules, validators, command / query + handlers, save strategy, factory / flow-query / step-validator cases, base-path guard | SAP-00b |
 | UI enum + label, `anId` draft field, SAP Ariba spec / payload / read-back / https rule / token-host warning, outbound picker | SAP-00c |
 | `SAPAribaRequestSender`, `SAPAribaIntegration`, registrations, `AppIdToIntegration` entries | SAP-01 |
-| `SAPAribaScimPayloadBuilder.BuildUser`, create / get overrides | SAP-02 |
+| `MapAndPreparePayloadAsync` override + `BuildUser`, create / get overrides | SAP-02 |
 | `BuildPatch`, update / replace / delete overrides, D19 check | SAP-03 |
 | Group assignment steps: `BuildMemberPatch`, `BuildGroupStep`, create step 2 (SAP-02), update steps 2 and 3 (SAP-03) | SAP-02 / SAP-03 |
 | Realm configuration, rotation, ⑯ results, runbook note | SAP-06 |
