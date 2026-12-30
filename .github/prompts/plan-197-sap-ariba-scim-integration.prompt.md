@@ -1,6 +1,6 @@
 ---
-name: "[Dev Task] [SAP Ariba][KloudIdentity] SAP Ariba SCIM integration — auth method SAPAriba = 11 (connector, Mgt-Portal, UI), SAPAribaIntegration for users, app-routed SAPAribaGroupIntegration for groups, realm configuration"
-description: "One plan for the whole approved LLD (r2). Wave 1: SAP-00a connector auth method (SAPAriba = 11, SAPAribaAuthStrategy with token cache, Bearer + x-anId header branch, DI); SAP-00b Mgt-Portal storage of the step (entity, table + migration, command / query / validators, factory and flow-query cases, D21 rules); SAP-00c UI 'SAP Ariba' step form; SAP-01 SAPAribaIntegration with the shared request sender (fixed Accept, 401 → invalidate + retry once); SAP-02 SCIM user body, scim+json, create conflict, identifier; SAP-03 PatchOp update of patched attributes only, deactivate, delete 409, required attributes never removed, ThirdPartyUser 404 log. Wave 2: SAP-04 IGroupIntegration + factory + AppIdToGroupIntegration + provider routing; SAP-05 SAPAribaGroupIntegration (members by userName, double-encoded ids, chunks). Wave 3: SAP-06 realm configuration, secret rotation, test-realm run — LLD ⑦ D1–D21; ⑨; ⑩; ⑪; ⑫; ⑬; ⑭ T-1–T-29; ⑮; ⑯."
+name: "[Dev Task] [SAP Ariba][KloudIdentity] SAP Ariba SCIM integration — auth method SAPAriba = 11 (connector, Mgt-Portal, UI), SAPAribaIntegration for users with group assignment as user action steps, realm configuration"
+description: "One plan for the whole approved LLD (r2). Wave 1: SAP-00a connector auth method (SAPAriba = 11, SAPAribaAuthStrategy with token cache, Bearer + x-anId header branch, DI); SAP-00b Mgt-Portal storage of the step (entity, table + migration, command / query / validators, factory and flow-query cases, D21 rules); SAP-00c UI 'SAP Ariba' step form; SAP-01 SAPAribaIntegration with the shared request sender (fixed Accept, 401 → invalidate + retry once); SAP-02 SCIM user body, scim+json, create conflict, identifier; SAP-03 PatchOp update of patched attributes only, deactivate, delete 409, required attributes never removed, ThirdPartyUser 404 log; group assignment steps (CREATE step 2 Assign Group; EDIT step 2 Assign Group, step 3 Remove User from Group). Wave 2 (SAP-04 / SAP-05 group integration) removed by review. Wave 3: SAP-06 realm configuration, secret rotation, test-realm run — LLD ⑦ D1–D10, D13 (group id encoding), D15–D21; ⑨; ⑪; ⑫; ⑬; ⑭ T-1–T-13, T-20–T-28 + T-30–T-35; ⑮; ⑯."
 ---
 
 # SAP Ariba SCIM Integration — Implementation Plan (all waves)
@@ -14,15 +14,16 @@ This plan comes from `.docs/sap-ariba-scim-integration-lld.html` (**LLD draft r2
 | 1 | SAP-00a auth method (connector) | KloudIdentity | D2, D3, D10, D16, D17 | T-1, T-3, T-20 (strategy), T-21–T-26 |
 | 1 | SAP-00b auth method storage | KloudIdentity-Mgt-Portal | D2, D17, D21 | Portal tests (⑭ note) |
 | 1 | SAP-00c auth step form | KloudIdentity-UI | D2, D21 | UI tests (⑭ note) |
-| 1 | SAP-01 integration class, transport, retry | KloudIdentity | D1, D3, D11 (sender), D16, D18 | T-2, T-4, T-20 |
+| 1 | SAP-01 integration class, transport, retry | KloudIdentity | D1, D3 (sender), D16, D18 | T-2, T-4, T-20 |
 | 1 | SAP-02 user body, content type, create | KloudIdentity | D4, D5, D8, D9, D15 | T-5, T-6, T-12, T-13 |
 | 1 | SAP-03 update, deactivate, delete | KloudIdentity | D6, D7, D19, D20 | T-7–T-11, T-27, T-28 |
-| 2 | SAP-04 app-routed group path | KloudIdentity | D11 | T-19 |
-| 2 | SAP-05 group integration | KloudIdentity | D11–D15 | T-14–T-18, T-29 |
+| 1 | SAP-02 / SAP-03 group assignment steps (create step 2; update steps 2 and 3) | KloudIdentity | D13 (encoding); review decision (PART 2C #6) | T-30–T-35 |
+| ~~2~~ | ~~SAP-04 app-routed group path~~ — removed by review | — | ~~D11~~ | ~~T-19~~ |
+| ~~2~~ | ~~SAP-05 group integration~~ — removed by review | — | ~~D11, D12, D14~~ | ~~T-14–T-18, T-29~~ |
 | 3 | SAP-06 configuration, rotation, test-realm run | all (manual) | D10, D17, D21 | ⑯ checklist |
 
 GitHub: parent Kloudynet-Technologies/KloudIdentity#197. Tasks:
-- KloudIdentity: SAP-00a #198, SAP-01 #199, SAP-02 #200, SAP-03 #201, SAP-04 #202, SAP-05 #203, SAP-06 #204.
+- KloudIdentity: SAP-00a #198, SAP-01 #199, SAP-02 #200, SAP-03 #201, SAP-06 #204. SAP-04 #202 and SAP-05 #203 are no longer needed (group integration removed by review; group membership is handled by the user action steps under SAP-02 / SAP-03).
 - KloudIdentity-Mgt-Portal: SAP-00b #613.
 - KloudIdentity-UI: SAP-00c #85.
 
@@ -33,6 +34,8 @@ Verified on 30 Dec 2026. Every file this plan touches was read before it was wri
 
 No drift from the LLD's ⑤ anchors.
 
+**Revision 30 Dec 2026 (plan review on KloudIdentity#205):** the SAP-05 group integration is not required. Group membership is sent as extra user action steps instead: **Create User** — step 1 `POST /Users`, step 2 **Assign Group**; **Update User** — step 1 `PATCH /Users/{id}`, step 2 **Assign Group**, step 3 **Remove User from Group**. SAP-04 (which existed only to route SAP-05) is removed with it. `NonSCIMGroupProvider`, the legacy group classes and `AppSettings` are no longer touched. The Portal and UI parts are unchanged (the steps are configured in the existing action-step editor).
+
 ## Implementation Placement
 
 | Item | Location |
@@ -42,17 +45,16 @@ No drift from the LLD's ⑤ anchors.
 | Portal (SAP-00b) | `KN.KI.Domain/Authentication/Entities/AuthenticationMethods.cs` (`SAPAriba = 11`), new `SAPAribaAuthentication.cs`; `KN.KI.Application/Authentication/…` new DTO, endpoint rules, validators, `CreateSAPAribaAuthCommandV2` + handler, `SAPAribaAuthStrategy`, `GetSAPAribaAuthQueryV2` + handler + result; one case each in `AuthenticationStrategyFactory`, `GetAuthenticationFlowQueryHandler`, `AuthenticationFlowStepDtoValidator`; one guard in `EditIntegrationMethodURIsCommandHandler`; `KN.KI.Infrastructure/…` new repository + interface, `SAPAribaAuthConfiguration`, `KNContext` DbSet, DI line, migration `Add_SAPAriba_Authentication` |
 | UI (SAP-00c) | `src/features/applications/types.ts`, `credentials/types.ts`, `credentials/authMethods.ts`, `applications/outbound/types.ts`, `outbound/methods/RestAuthStepFields.tsx` (`AuthenticationMethodTab.tsx` picks it up unchanged) |
 | Users (SAP-01–03) | new `KN.KloudIdentity.Mapper/MapperCore/IntegrationMethods/PNB/SAPAribaRequestSender.cs`, `SAPAribaScimPayloadBuilder.cs`, `SAPAribaIntegration.cs`; `ServiceExtension.cs` registrations; `Microsoft.SCIM.WebHostSample/appsettings.json` `AppIdToIntegration` |
-| Groups (SAP-04–05) | `KN.KloudIdentity.Mapper.Domain/Shared/AppSettings.cs` (`AppIdToGroupIntegration`, `MemberValueIsUserName`, `GroupMemberChunkSize`); new `MapperCore/Group/IGroupIntegration.cs`, `IGroupIntegrationFactory.cs`, `GroupIntegrationFactory.cs`; new `PNB/SAPAribaGroupIntegration.cs`; `Microsoft.SCIM.WebHostSample/Provider/NonSCIMGroupProvider.cs` (route first); `appsettings.json` `AppIdToGroupIntegration` |
-| Connector tests | new `KN.KloudIdentity.MapperTests/Auth/SerilogCapture.cs`, `Auth/SAPAribaAuthStrategyTests.cs`, `Utils/HttpClientExtensionsTests.cs`, `MapperCore/PNB/SAPAribaTestHttp.cs`, `SAPAribaScimPayloadBuilderTests.cs`, `SAPAribaIntegrationTests.cs`, `SAPAribaGroupIntegrationTests.cs`, `MapperCore/Group/GroupIntegrationFactoryTests.cs` |
+| Group assignment steps (SAP-02 / SAP-03) | inside `SAPAribaIntegration.cs` (`ProvisionAsync` / `UpdateAsync` group-step branch) and `SAPAribaScimPayloadBuilder.cs` (`BuildMemberPatch`, group-step keys); no group class, no provider change |
+| Connector tests | new `KN.KloudIdentity.MapperTests/Auth/SerilogCapture.cs`, `Auth/SAPAribaAuthStrategyTests.cs`, `Utils/HttpClientExtensionsTests.cs`, `MapperCore/PNB/SAPAribaTestHttp.cs`, `SAPAribaScimPayloadBuilderTests.cs`, `SAPAribaIntegrationTests.cs`, `SAPAribaGroupStepTests.cs` |
 | Portal / UI tests | `KN.KI.UnitTests/Application/Authentication/Commands/V2/CreateSAPAribaAuthCommandV2HandlerTests.cs`, `…/Queries/V2/GetSAPAribaAuthQueryV2HandlerTests.cs`; UI `src/features/credentials/authMethods.sapAriba.test.ts` |
-| Delivery | Each repo's work is its own PR (LLD ⑮). Deploy order Mgt-Portal → UI → connector. Wave 1 ships users alone; Wave 2 adds groups |
+| Delivery | Each repo's work is its own PR (LLD ⑮). Deploy order Mgt-Portal → UI → connector. Wave 1 ships users with their group assignment steps; Wave 3 configures and tests the realms |
 
 ## 🟥 PART 1: ARCHITECTURAL CONTEXT & INTENT
 
 The REST integration (`RESTIntegrationV4`) can reach Ariba's URLs. It cannot produce Ariba's token call, its SCIM bodies or a SCIM PatchOp, and its update path would send unpatched attributes with default values (LLD ⑥ G1–G9). So the design adds:
 - a new **auth method** `SAPAriba` across the three repos;
-- one app-specific **user class** on the Kiosk pattern;
-- an **app-routed group path**.
+- one app-specific **user class** on the Kiosk pattern, which also sends the **group assignment steps** of the user's CREATE and EDIT actions.
 
 No generic class changes behaviour for any other app.
 
@@ -60,7 +62,7 @@ No generic class changes behaviour for any other app.
 
 Step 1 of the realm's outbound flow becomes a `SAPAriba` step, so that:
 - the Portal shows the flow that actually runs;
-- users, groups and any later Ariba API get the token through `AuthContextV2.GetTokenListAsync`;
+- users, group assignment and any later Ariba API get the token through `AuthContextV2.GetTokenListAsync`;
 - the form shows only Ariba's fields (Client ID, Client secret, Token URL, ANID).
 
 Step 2 stays the existing `APIKey` step with `AuthHeaderName = apiKey`.
@@ -93,20 +95,14 @@ The Portal stores the step like every other method: its own entity and table, th
 - **Create conflict (D15).** It is resolved by a `userName eq` filter lookup, so Entra retries are idempotent.
 - **404 on PATCH / PUT / DELETE.** One GET distinguishes Ariba's ThirdPartyUser limitation (D19, Warning). The call still fails.
 
-**Groups (SAP-04–05).** The legacy group classes cannot be used for Ariba:
-- they call the obsolete `GetTokenAsync`, which throws for outbound;
-- they send raw id arrays (G7).
-
-`NonSCIMGroupProvider` asks a new `IGroupIntegrationFactory` first. With no `AppIdToGroupIntegration` mapping it calls the legacy classes exactly as today (T-19).
-
-`SAPAribaGroupIntegration`:
-- reads the app config;
-- takes endpoints from GROUP actions;
-- builds its client through the same sender (no dependency on the user class, D11);
-- turns each member id into a `userName` by `GET /Users/{id}`, cached for the request, all before anything is sent (D12);
-- double-encodes group ids in paths (D13);
-- sends members in chunks of `GroupMemberChunkSize` (default 500, max 8000, D14);
-- replaces the provider's GUID with Ariba's id (D13).
+**Group assignment (review decision, replaces SAP-04 / SAP-05).** Entra group provisioning is not used for Ariba. Membership is part of the user flow, through extra action steps that `CreateUserV4` / `UpdateUserV4` already run in `StepOrder`:
+- **Create User:** step 1 `POST /Users`; step 2 **Assign Group** = `PATCH /Groups/{groupId}` `{op: add, path: members, value: [{type: User, value: <userName>}]}`, immediately after the user is created.
+- **Update User:** step 1 `PATCH /Users/{id}`; step 2 **Assign Group** (`op: add`); step 3 **Remove User from Group** (`op: remove`).
+- A step is a group step when its mapping has the destination `assignGroupId` (add) or `removeGroupId` (remove); the step's endpoint is `…/Groups/{0}` and `{0}` is the mapped group id, double-encoded (D13). The member value is the user's `userName`, mapped on the same step.
+- The group id comes from the step's mapping (Direct from an Entra attribute, or a Constant), so each realm decides which group is assigned or removed without code.
+- An empty group id → the step sends nothing (Information). On update a group step runs only when a Direct attribute of that step was patched, so an unrelated PATCH does not re-send membership.
+- `add` answered with 409 (already a member) and `remove` answered with 404 / 409 (not a member) are success + Warning; any other non-2xx fails the step (the step's `IsMandatory` decides whether the flow continues).
+- No group class, no `NonSCIMGroupProvider` change, no member resolution, no chunking: one member per call.
 
 **Configuration (SAP-06, D10).** Use one app id per realm, each with its own auth flow, ANID and actions. `appsettings.json` carries only the two class mappings: no headers, no secrets. The test-realm client secret and application key are rotated before go-live (D17).
 
@@ -166,23 +162,21 @@ CREATE step: `Identifier → …:id`. GET step: `UserName → …:userName`.
 | DELETE /Users/{id} | `DELETE /Users/{id}` | 409 → success + Warning (D7) |
 | 404 on PATCH / PUT / DELETE | one `GET /Users/{id}` | `passwordAdapter = ThirdPartyUser` → Warning "KBA 3741522"; the call fails either way (D19) |
 
-**Group operations (endpoints from GROUP actions; ids double-encoded):**
+**Group assignment steps (USER actions; group id double-encoded, D13):**
 
-| Entra | Ariba | Rule |
-|---|---|---|
-| POST /Groups | `POST /Groups` (core + profile Group schemas, `displayName`, profile `name`, first member chunk) | reply `id` replaces the provider GUID; further chunks → `PATCH add`; conflict → `displayName eq` lookup, then members added |
-| PATCH members add / remove | `PATCH` `{op, path: "members", value: [{type: "User", value: userName}]}` per chunk | members resolved first (all or nothing, D12); remove without value → `replace members []` |
-| PATCH displayName | `PATCH replace displayName` | — |
-| PUT /Groups/{id} | `PUT` (EDIT step with PUT, else the EDIT endpoint) | first chunk in the body, rest added |
-| DELETE /Groups/{id} | `DELETE` | 409 → success |
-| GET /Groups/{id} | `GET` | `Core2Group { id, displayName }`; 404 → `NotFoundException` |
+| Flow | Step | Ariba call | Rule |
+|---|---|---|---|
+| Create User | 1 | `POST /Users` | as above |
+| Create User | 2 Assign Group | `PATCH /Groups/{groupId}` `{op: "add", path: "members", value: [{type: "User", value: <userName>}]}` | runs right after step 1; empty group id → no call; 409 → success + Warning |
+| Update User | 1 | `PATCH /Users/{id}` | as above |
+| Update User | 2 Assign Group | `PATCH /Groups/{groupId}` `op: "add"` | only when a Direct row of the step is patched; 409 → success + Warning |
+| Update User | 3 Remove User from Group | `PATCH /Groups/{groupId}` `op: "remove"`, same value | only when a Direct row of the step is patched; 404 / 409 → success + Warning |
+
+Group-step mapping destinations (`urn:kn:ki:schema:` +): `assignGroupId` (add) or `removeGroupId` (remove), plus `userName`. Endpoint `…/Groups/{0}`, verb PATCH.
 
 **Settings (connector):**
 ```
 IntegrationMappings.AppIdToIntegration      { "<appId>": "SAPAribaIntegration" }
-IntegrationMappings.AppIdToGroupIntegration { "<appId>": "SAPAribaGroupIntegration" }      (new)
-AppIntegrationConfigs[].MemberValueIsUserName  bool, default false                          (new, optional)
-AppIntegrationConfigs[].GroupMemberChunkSize   int?, default 500, capped 8000               (new, optional)
 ```
 
 **Interfaces:**
@@ -190,8 +184,6 @@ AppIntegrationConfigs[].GroupMemberChunkSize   int?, default 500, capped 8000   
 IAribaTokenInvalidator { void Invalidate(object authConfig); }
 SAPAribaAuthStrategy : IAuthStrategy, IAribaTokenInvalidator
 SAPAribaRequestSender  CreateClientAsync(appConfig) · SendAsync(appConfig, buildRequest, operation, corrId)  (401 → invalidate + one retry)
-IGroupIntegration { CreateAsync · GetAsync · UpdateAsync(IPatch) · ReplaceAsync · DeleteAsync }
-IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null = legacy classes
 ```
 
 **Errors (LLD ⑫):**
@@ -202,8 +194,8 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 | Token call non-2xx / no `access_token` | `AuthenticationException`; nothing cached | Error: token host, status |
 | 401 on a SCIM call | invalidate, new client, retry once; then fail | Warning on retry; Error on the second 401 (hint: region pair, D21) |
 | 400 / 412 / 413 / 5xx | `HttpRequestException` with status and body ≤ 500 chars | Error: AppId, CorrelationID, operation, status, truncated body |
-| Member not resolvable | nothing sent, `InvalidOperationException` | Error: group id, member id |
-| Group mapped to an unregistered class | `InvalidOperationException` | Error |
+| Group step without `userName` | nothing sent, `ArgumentException` | — |
+| Group step: add 409 / remove 404 or 409 | success | Warning: group id, AppId, CorrelationID |
 
 ## 🟨 PART 2B: IMPLEMENTATION PHASES (MILESTONES)
 
@@ -213,7 +205,7 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 - **Logic:**
   - `SAPAriba = 11` with a doc comment;
   - the `SAPAribaAuthentication` record and `IAribaTokenInvalidator`;
-  - every SAP Ariba constant of the plan in a new `#region SAP Ariba Integration` of `AppConstant`: grant type, `x-anId`, cache prefix, skew / fallback / minimum lifetimes, the media type, schema URNs, PatchOp URN, `ThirdPartyUser`, body log limit, default and max chunk size.
+  - every SAP Ariba constant of the plan in a new `#region SAP Ariba Integration` of `AppConstant`: grant type, `x-anId`, cache prefix, skew / fallback / minimum lifetimes, the media type, schema URNs, PatchOp URN, `ThirdPartyUser`, body log limit.
 - **Agent Instruction:** "Add only the enum value, the record, the interface and the constants."
 - **Checkpoint:** solution builds. Commit `feat(auth): add SAPAriba auth method contracts (SAP-00a)`.
 
@@ -304,7 +296,8 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
     - requires `userName` and a POST step;
     - a 2xx reply → base `GetIDValue` (first create step only);
     - a conflict → `userName eq` lookup;
-    - a non-first create step → null.
+    - a non-first create step → null;
+    - a group step (Phase 10) → the Assign Group call, null.
   - **`GetAsync`:** GET `/Users/{id}`; 404 → `NotFoundException`.
 - **Checkpoint:** T-5, T-6, T-12, T-13 green. Commit `feat(sap-ariba): build SCIM user body and handle create conflicts (SAP-02)`.
 
@@ -319,47 +312,27 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
   - **404 on PATCH / PUT / DELETE:** D19 GET + Warning, then fail.
 - **Checkpoint:** T-7–T-11, T-27, T-28 green. Commit `feat(sap-ariba): send SCIM PatchOp for patched attributes (SAP-03)`.
 
-### Wave 2 — SAP-04 / SAP-05 (KloudIdentity)
-
-#### Phase 10: SAP-04 — app-routed group path
+#### Phase 10: SAP-02 / SAP-03 — group assignment steps
 - **Logic:**
-  - **Settings:** `AppIdToGroupIntegration`, `MemberValueIsUserName`, `GroupMemberChunkSize`.
-  - **Contracts:** `IGroupIntegration`, `IGroupIntegrationFactory`.
-  - **`GroupIntegrationFactory`:** returns null without a mapping; throws when the mapped class is not registered.
-  - **`NonSCIMGroupProvider`:** routes Create (after validation and metadata, before the GUID), Delete, Replace, Update and Retrieve through the factory; otherwise the legacy call is unchanged.
-  - **Registration:** the factory.
-- **Agent Instruction:** "Do not edit any legacy group class."
-- **Checkpoint:** T-19 green; all existing group tests unchanged and green. Commit `feat(groups): add app-routed group integration path (SAP-04)`.
-
-#### Phase 11: SAP-05 — SAPAribaGroupIntegration
-- **Logic:**
-  - **Config and client:** app config via `IGetFullAppConfigQuery`; endpoints from GROUP actions; client and retry via the sender.
-  - **Members:**
-    - resolution via the USER GET step, cached per request, skipped with `MemberValueIsUserName`, all-or-nothing;
-    - operation values read from the JSON array, a string or an object.
-  - **Operations:**
-    - create (first chunk in the body, rest added; conflict → `displayName eq` lookup);
-    - add / remove / replace members in chunks;
-    - rename;
-    - replace (PUT);
-    - delete (409 → success);
-    - get.
-  - **Group ids:** double-encoded.
-  - **Logs:** audit `CreateLogEntity` on every success.
-  - **Registration:** `IGroupIntegration → SAPAribaGroupIntegration`.
-  - **appsettings:** `AppIdToGroupIntegration` for both realms.
-- **Checkpoint:** T-14–T-18, T-29 green. Commit `feat(sap-ariba): add SAPAribaGroupIntegration (SAP-05)`.
+  - **Builder:** keys `assignGroupId`, `removeGroupId`; `IsGroupStep(flat)`; `BuildMemberPatch(op, userName)` = PatchOp `{op, path: "members", value: [{type: "User", value: userName}]}`; `BuildGroupStep(flat)` = `{ op, groupId, userName }` (internal, never sent).
+  - **`MapAndPreparePayloadAsync`:** a group step returns `BuildGroupStep`; every other step returns `BuildUser` (unchanged).
+  - **`ProvisionAsync`:** a group step on CREATE (step 2) → `PATCH {endpoint with groupId double-encoded}` add; returns null, so the identifier from step 1 is kept.
+  - **`UpdateAsync`:** a group step on EDIT (step 2 add, step 3 remove) → runs only when a Direct row of the step is patched (not captured → when the group id has a value); then the same PATCH.
+  - **Rules:** `userName` required on a group step (`ArgumentException`); empty group id → no call, Information; add 409 → success + Warning; remove 404 / 409 → success + Warning; other non-2xx → `HttpRequestException` (truncated body); 401 → sender retry.
+  - **Logs:** `[SAPAribaIntegration]` Information "User assigned to group" / "User removed from group" with group id, AppId, CorrelationID; audit `CreateLogAsync` (`LogType.Provision` on create, `LogType.Edit` on update).
+- **Agent Instruction:** "Do not add a group class, an `AppSettings` property or any `NonSCIMGroupProvider` change."
+- **Checkpoint:** T-30–T-35 green. Commit `feat(sap-ariba): add group assignment steps to user create and update (SAP-02 / SAP-03)`.
 
 ### Wave 3 — SAP-06 (all, manual)
 
-#### Phase 12: Configuration, rotation, test-realm run
+#### Phase 11: Configuration, rotation, test-realm run
 - **Logic:**
   - deploy Mgt-Portal → UI → connector;
   - rotate the test-realm client secret and application key first;
-  - per realm in the Portal: REST outbound, step 1 SAP Ariba (Client ID, secret, Token URL, ANID), step 2 API key (`apiKey`), USER and GROUP actions on `https://openapi.ariba.com/api/mds/v1/prod/scim/…` (base path not repeated), mapping per D4;
-  - the LLD ⑯ checklist on the test realm before Wave 1 is closed (id vs userName, charset, conflict body, ANIDs, 500-member PATCH, site variant);
+  - per realm in the Portal: REST outbound, step 1 SAP Ariba (Client ID, secret, Token URL, ANID), step 2 API key (`apiKey`), USER actions on `https://openapi.ariba.com/api/mds/v1/prod/scim/…` (base path not repeated), mapping per D4: CREATE step 1 `POST …/Users`, step 2 Assign Group `PATCH …/Groups/{0}` (`assignGroupId`, `userName`); EDIT step 1 `PATCH …/Users/{0}`, step 2 Assign Group (`assignGroupId`, `userName`), step 3 Remove User from Group (`removeGroupId`, `userName`); Entra group provisioning left off for these apps;
+  - the LLD ⑯ checklist on the test realm before Wave 1 is closed (id vs userName, charset, conflict body, ANIDs, site variant; add of an existing member and remove of a non-member return codes);
   - a runbook note in the ops wiki.
-- **Checkpoint:** ⑯ answered and recorded; `MemberValueIsUserName` set only if `id == userName`.
+- **Checkpoint:** ⑯ answered and recorded; a test user is created, assigned to its group, moved to another group and removed from the first one on the test realm.
 
 ## 🟧 PART 2C: DEVIATIONS FROM THE LLD
 
@@ -370,27 +343,27 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 | 3 | T-3 is checked on the cache entry's expiry and `ComputeLifetime`, plus a real-cache "within lifetime → no call" test | T-3: "after `expires_in − 120 s` → new call" | `IMemoryCache` has no clock a test can move; the expiry written proves the rule deterministically. |
 | 4 | A half-patched `name` (only givenName or only familyName) or phone list (only work or only fax) is merged with the user from one `GET` before the whole object / array is replaced | D6: "replace per changed top-level attribute" | `UpdateUserV4` applies the PATCH to an empty user, so a plain replace of `name` with only the patched half would wipe the other half in Ariba. Filtered paths are rejected by Ariba (400, review's Postman test), so a merge is the only safe way. |
 | 5 | `SAPAribaIntegration` overrides `ProvisionAsync`, `GetAsync`, `UpdateAsync`, `ReplaceAsync` and `DeleteAsync` | ⑨ says the base `ProvisionAsync` / `GetAsync` / `ReplaceAsync` / `DeleteAsync` run | The base methods throw on any non-2xx before the class could apply the 401 retry (D3), the create conflict (D15), the delete 409 (D7) or the ThirdPartyUser check (D19). The overrides keep the base's step checks, identifier logic (`GetIDValue`, `IsFirstCreateStep`) and audit logs. |
-| 6 | New `SAPAribaRequestSender` (client, Accept, 401 retry, encoding / filter / truncation helpers), used by both Ariba classes | ⑧ lists no shared component | D11 requires the group class to have no dependency on the user class; one shared sender keeps the auth and retry rule in one place instead of two copies. |
+| 6 | No group integration (SAP-04 / SAP-05 removed, D11, D12, D14, T-14–T-19, T-29 dropped). Group membership is sent by user action steps: CREATE step 2 Assign Group; EDIT step 2 Assign Group, step 3 Remove User from Group | ⑨ / ⑩ / ⑮: Wave 2 group integration through `IGroupIntegration` and `SAPAribaGroupIntegration` | Plan review decision on KloudIdentity#205: SAP-05 is not required; membership follows the user's create / update. D13 (double-encoded group ids) still applies. New tests T-30–T-35. |
 | 7 | `UpdateAsync` re-maps the flat values from the EDIT step's schemas | D6 builds the PatchOp "from the D4 SCIM body" | The payload `UpdateUserV4` passes is already the D4 body (from `MapAndPreparePayloadAsync`), whose flat keys are gone; the patched set is matched on the mapping rows' destinations. Same result. |
 | 8 | D21 region pair: the Portal logs a Warning and the UI shows a warning when the token host is not a known Ariba token host, and names the API host that pairs with it | D21: "token host and action host must be the same region pair — a warning" | The auth step and the actions are saved by separate requests, so neither save sees the other's host. The doubled base path is rejected in `EditIntegrationMethodURIsCommandHandler` for every app (that path is never valid). |
-| 9 | Members beyond one chunk on group create / replace: the first chunk goes in the POST / PUT body, the rest by `PATCH add`; on a create conflict all members are added by PATCH | D14 speaks of PATCH chunks only | Keeps every call within the chunk size and makes a retried create still converge. |
+| 9 | New `SAPAribaRequestSender` (client, Accept, 401 retry, encoding / filter / truncation helpers) | ⑧ lists no shared component | Keeps the auth and retry rule in one place for user and group-step calls, and testable without the integration class. |
 | 10 | `active` defaults to `true` in the create / replace body when not mapped | D4: "`active` is a boolean" | Ariba requires `active` on create; Entra always maps it, so this only guards a missing mapping. |
 | 11 | One plan for all waves and repos | ⑮: "plans are written per wave" | Requested: one plan, delivered phase by phase. Each repo's work is still its own PR, in the deploy order of ⑮. |
 
 ## 🟦 PART 3: TECHNICAL CONSTRAINTS & GUARDRAILS
 - **Additive only.**
-  - **Connector shared code:** one enum value, one header branch, DI lines, two settings properties + one dictionary, and the provider's route-first lines.
-  - **Not touched:** `OAuth2Strategy`, `ApiKeyStrategy`, `AuthContextV2`, `RESTIntegrationV4`, `JSONParserUtilV2`, `UpdateUserV4`, the legacy group classes, any other `SetAuthenticationHeaders` branch.
+  - **Connector shared code:** one enum value, one header branch and DI lines.
+  - **Not touched:** `OAuth2Strategy`, `ApiKeyStrategy`, `AuthContextV2`, `RESTIntegrationV4`, `JSONParserUtilV2`, `UpdateUserV4`, `CreateUserV4`, `AppSettings`, `NonSCIMGroupProvider`, the legacy group classes, any other `SetAuthenticationHeaders` branch.
   - **Portal shared code:** one enum value, one case in each of three switch points, one DI line, one DbSet and the base-path guard.
 - **HTTP:**
   - never `new HttpClient()`; use `IHttpClientFactory.CreateClient()`;
   - never `refresh_token`;
   - cache before Key Vault.
 - **Encoding:** filter values are quoted and escaped; group ids are double-encoded; user ids are encoded once. No Entra value is put into a URL unencoded.
-- **No partial membership:** every member is resolved before the first group call.
+- **Group steps:** one member per call; the group id only from the step's mapping; nothing sent when it is empty.
 - **Logging (blocking gate):**
-  - prefixes `[SAPAribaAuthStrategy]`, `[SAPAriba]` (sender), `[SAPAribaIntegration]`, `[SAPAribaGroupIntegration]`, with AppId and CorrelationID;
-  - Information on success paths, Warning on retry / conflict / 409 / skipped required attributes / ThirdPartyUser / fallback lifetime, Error on failures;
+  - prefixes `[SAPAribaAuthStrategy]`, `[SAPAriba]` (sender), `[SAPAribaIntegration]`, with AppId and CorrelationID;
+  - Information on success paths, Warning on retry / conflict / 409 / already-member / not-a-member / skipped required attributes / ThirdPartyUser / fallback lifetime, Error on failures;
   - bodies truncated to 500 characters; never a token, secret, Basic value, client id, application key or user list;
   - every success writes the existing audit entry (`CreateLogAsync` / `CreateLogEntity`).
 - **Secrets:** Key Vault only, through the Portal and `ISecretManager`. Nothing secret in `appsettings`, tests, plans, commits or PRs; tests use fake values. The real Ariba credentials from the application note are never copied anywhere and are rotated before go-live.
@@ -406,8 +379,7 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 | `SAPAribaRequestSender`, `SAPAribaIntegration`, registrations, `AppIdToIntegration` entries | SAP-01 |
 | `SAPAribaScimPayloadBuilder.BuildUser`, create / get overrides | SAP-02 |
 | `BuildPatch`, update / replace / delete overrides, D19 check | SAP-03 |
-| `AppIdToGroupIntegration`, `MemberValueIsUserName`, `GroupMemberChunkSize`, `IGroupIntegration`, factory, provider routing | SAP-04 |
-| `SAPAribaGroupIntegration`, group builder methods, `AppIdToGroupIntegration` entries | SAP-05 |
+| Group assignment steps: `BuildMemberPatch`, `BuildGroupStep`, create step 2 (SAP-02), update steps 2 and 3 (SAP-03) | SAP-02 / SAP-03 |
 | Realm configuration, rotation, ⑯ results, runbook note | SAP-06 |
 
 **Verification scenarios (LLD ⑭):**
@@ -424,12 +396,7 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 - [ ] **T-11** delete → `DELETE`; 409 → success.
 - [ ] **T-12** the create reply's `id` becomes the identifier.
 - [ ] **T-13** create 409 → `userName eq` lookup → existing id.
-- [ ] **T-14** group create body (core + profile schemas), reply id kept, GUID replaced.
-- [ ] **T-15** member add: id → GET user → userName in the PATCH; the lookup is cached within the request.
-- [ ] **T-16** an unresolvable member → nothing sent, error.
-- [ ] **T-17** group id `A/B` → `A%252FB` in the path.
-- [ ] **T-18** default chunk 500, 1201 members → three PATCH calls; a configured 9000 → 8000.
-- [ ] **T-19** app without a group mapping → factory returns null, legacy class called.
+- ~~T-14–T-19~~ removed with the group integration (PART 2C #6).
 - [ ] **T-20** no secret, token, application key or full body in captured logs (strategy and integration legs).
 - [ ] **T-21** 20 parallel token calls on an empty cache → one token request.
 - [ ] **T-22** cache hit → no `ISecretManager` call.
@@ -439,7 +406,13 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 - [ ] **T-26** after `Invalidate` the next call fetches a new token; `IAuthStrategy` (SAPAriba) and `IAribaTokenInvalidator` are one instance per scope.
 - [ ] **T-27** PATCH clearing `userName`, `active` or the only email → no `remove` op.
 - [ ] **T-28** 404 on PATCH for a ThirdPartyUser → distinct Warning, call fails; 404 for a missing user → normal error.
-- [ ] **T-29** the group class builds its client through `AuthContextV2` (no `SAPAribaIntegration` dependency); 401 → invalidate + one retry.
+- ~~T-29~~ removed with the group integration (PART 2C #6).
+- [ ] **T-30** CREATE step 2 (Assign Group) → `PATCH /Groups/{id}` with `op: add`, `path: members`, `value: [{type: User, value: <userName>}]`, scim+json; the identifier from step 1 is kept.
+- [ ] **T-31** EDIT step 2 (Assign Group) and step 3 (Remove User from Group) with the group attribute patched → one `add` to the new group, one `remove` from the old group, in step order.
+- [ ] **T-32** empty group id → no HTTP call; EDIT group step whose Direct rows are not patched → no HTTP call.
+- [ ] **T-33** group id `A/B` → `A%252FB` in the path (D13).
+- [ ] **T-34** add 409 → success + Warning; remove 404 / 409 → success + Warning; add 400 → `HttpRequestException` with the truncated body.
+- [ ] **T-35** group step without `userName` → `ArgumentException`, nothing sent; 401 on a group step → invalidate + one retry.
 - [ ] **Portal:** new step → secret in Key Vault, row `"*"`; edit with `"*"` keeps secret and IV; non-https `TokenUrl` rejected; doubled base path rejected; the flow query returns the PART 2 contract with `ClientSecret = "*"`.
 - [ ] **UI:** SAP Ariba listed in the outbound picker; four required fields, secret masked; payload carries only those fields; https rule; token-host warning.
 - [ ] **Deviation 4:** a givenName-only PATCH keeps Ariba's familyName; a fax-only PATCH keeps the work phone.
@@ -448,7 +421,7 @@ IGroupIntegrationFactory { IGroupIntegration? Get(string? appId) }      // null 
 # connector
 cd /d/workspace/KloudIdentity
 dotnet build Microsoft.SCIM.sln -c Release
-dotnet test KN.KloudIdentity.MapperTests/KN.KloudIdentity.MapperTests.csproj -c Release --no-build --filter "FullyQualifiedName~SAPAriba|FullyQualifiedName~HttpClientExtensionsTests|FullyQualifiedName~AuthContextV2Tests|FullyQualifiedName~GroupIntegrationFactoryTests|FullyQualifiedName~ASNBKioskIntegrationTests|FullyQualifiedName~RESTIntegrationV4"
+dotnet test KN.KloudIdentity.MapperTests/KN.KloudIdentity.MapperTests.csproj -c Release --no-build --filter "FullyQualifiedName~SAPAriba|FullyQualifiedName~HttpClientExtensionsTests|FullyQualifiedName~AuthContextV2Tests|FullyQualifiedName~ASNBKioskIntegrationTests|FullyQualifiedName~RESTIntegrationV4"
 # Mgt-Portal
 cd /d/workspace/KloudIdentity-Mgt-Portal/src/Backend
 dotnet build -c Release
@@ -458,32 +431,32 @@ cd /d/workspace/KloudIdentity-UI
 npm run lint && npx tsc --noEmit && npx vitest run src/features/credentials/authMethods.sapAriba.test.ts
 ```
 
-Each new test is checked to fail when its line of production code is broken, then restored. Kiosk, BO, REST V4, legacy group and existing auth tests stay green unchanged. All tests are local and mocked; nothing calls Ariba or writes to Azure.
+Each new test is checked to fail when its line of production code is broken, then restored. Kiosk, BO, REST V4, group and existing auth tests stay green unchanged. All tests are local and mocked; nothing calls Ariba or writes to Azure.
 
 ## ⬜ PART 5: IMPACT & DEPENDENCIES
 - **Impacted components:**
-  - connector: `HttpClientExtensions` (one branch), DI, `AppSettings` (additive), `NonSCIMGroupProvider` (route first), `appsettings.json` (four mapping lines);
+  - connector: `HttpClientExtensions` (one branch), DI, `appsettings.json` (two mapping lines);
   - Portal: three switch points, DI, context, the base-path guard;
   - UI: the outbound step picker.
   - No existing app's behaviour changes.
-- **Order:** SAP-00a → SAP-01 → SAP-02 → SAP-03 inside the connector; SAP-00b and SAP-00c in parallel in their repos; Wave 2 (SAP-04 → SAP-05) after Wave 1; SAP-06 last.
+- **Order:** SAP-00a → SAP-01 → SAP-02 → SAP-03 inside the connector; group assignment steps (Phase 10) after SAP-03; SAP-00b and SAP-00c in parallel in their repos; SAP-06 last.
 - **Deploy:** Mgt-Portal (with migration) → UI → connector. The connector may merge first (an unused enum value and unmapped classes harm nothing). A realm can be configured only after the Portal and UI are deployed.
 - **Contract between repos:** the enum value 11 and the step-detail names of PART 2 (`ClientId`, `TokenUrl`, `AnId`, `KeyVaultReference`, `EncryptedData`; `ClientSecret` UI ↔ Portal).
-- **Before Wave 1 is closed:** ⑯ item 1 (`id` vs `userName`) answered on the test realm (D8, D12).
+- **Before Wave 1 is closed:** ⑯ item 1 (`id` vs `userName`) answered on the test realm (D8).
 
 **Anti-drift log**
 - **Auth and headers:**
   - Do NOT override `GetAuthenticationAsync` for Ariba (LLD r1 did; r2 removed it).
   - Do NOT key the token cache by app id, read Key Vault before the cache, add a distributed cache or use `refresh_token`.
   - Do NOT put `x-anId`, `Accept` or any secret in `AppIntegrationConfigs` / `appsettings.json` (D10, D17, D18).
-  - Do NOT change any other branch of `SetAuthenticationHeaders`, or `RESTIntegrationV4`, `JSONParserUtilV2`, `UpdateUserV4` or the legacy group classes.
+  - Do NOT change any other branch of `SetAuthenticationHeaders`, or `RESTIntegrationV4`, `JSONParserUtilV2`, `CreateUserV4`, `UpdateUserV4`, `NonSCIMGroupProvider` or the legacy group classes.
 - **User calls:**
   - Do NOT send a filtered path (`emails[type eq "work"].value`); Ariba returns 400. Replace the whole array.
   - Do NOT treat a 404 on PATCH / PUT / DELETE as success, even for a ThirdPartyUser (D19).
   - Do NOT `remove` `userName`, `active` or the only email (D20).
   - Do NOT patch `passwordAdapter`; it is a Constant.
-- **Group calls:**
-  - Do NOT send a group PATCH before every member is resolved (D12).
-  - Do NOT assign the provider GUID before routing an app-mapped group create (D13).
-  - Do NOT send more than `GroupMemberChunkSize` members in one call (D14).
+- **Group assignment:**
+  - Do NOT add a group integration class, `AppIdToGroupIntegration` or a provider route (removed by review).
+  - Do NOT put a group id in a URL without double encoding (D13).
+  - Do NOT send a group step on update when none of its Direct attributes was patched.
 - **Logs:** Do NOT log tokens, secrets, the application key, the client id or full bodies (D16).
