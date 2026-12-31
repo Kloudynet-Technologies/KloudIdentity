@@ -144,10 +144,25 @@ public class EagleSOAPIntegration : SOAPIntegration
         var template = actionStep.Template
             ?? throw new InvalidOperationException($"ActionStep {actionStep.StepOrder} has no template. AppId: {appConfig.AppId}");
 
+        // The user's current Eagle record, read at most once per payload: a PATCH without "active" and without
+        // roles needs it for both the accountState and the groups.
+        var currentUserRead = false;
+        string? currentUserJson = null;
+        async Task<string?> CurrentEagleUserJsonAsync()
+        {
+            if (!currentUserRead)
+            {
+                currentUserJson = await FetchCurrentEagleUserJsonAsync(resource.Identifier, appConfig, cancellationToken);
+                currentUserRead = true;
+            }
+
+            return currentUserJson;
+        }
+
         var injected = template.Replace("{{CorrelationId}}", Guid.NewGuid().ToString(), StringComparison.Ordinal);
         if (injected.Contains(AccountStatePlaceholder, StringComparison.Ordinal))
         {
-            var accountState = await ResolveAccountStateAsync(resource, appConfig, cancellationToken);
+            var accountState = await ResolveAccountStateAsync(resource, appConfig, CurrentEagleUserJsonAsync);
             injected = injected.Replace(AccountStatePlaceholder, accountState, StringComparison.Ordinal);
         }
         string payload = SOAPParserUtil<Core2EnterpriseUser>.BuildPayload(injected, schema, resource);
@@ -156,15 +171,20 @@ public class EagleSOAPIntegration : SOAPIntegration
         // role.Display. placeholders are left for the ExecuteCustomLogicAsync (Logic App) enrichment step to fill.
         var groupNames = GroupNamesFromRoles(resource);
 
-        // A disable that carries no roles (Entra unassign / block sends active=false without roles) must not
-        // strip the user's groups: REINSERT replaces them all, and Eagle rejects the empty set. Keep the
-        // user's current Eagle groups instead.
+        // An update without roles must not strip the user's groups: REINSERT replaces them all, and Eagle
+        // rejects the empty set. Keep the user's current Eagle groups when the update is a disable (Entra
+        // unassign / block sends active=false without roles) or a PATCH that does not touch roles (a PATCH is
+        // applied to an empty user, so its roles are empty whenever the PATCH only changes other attributes).
         if (groupNames.Count == 0
             && HasGroupsRepeatUnit(payload)
-            && HasReinsertProcessingOption(payload)
-            && IsExplicitDisable(resource))
+            && HasReinsertProcessingOption(payload))
         {
-            groupNames = await GetCurrentEagleGroupNamesAsync(resource.Identifier, appConfig, cancellationToken);
+            var reason = IsExplicitDisable(resource) ? "disable"
+                : IsPatchWithoutRoles() ? "PATCH"
+                : null;
+
+            if (reason is not null)
+                groupNames = await GetCurrentEagleGroupNamesAsync(reason, resource.Identifier, appConfig, CurrentEagleUserJsonAsync);
         }
 
         payload = BuildGroups(payload, groupNames);
@@ -180,7 +200,7 @@ public class EagleSOAPIntegration : SOAPIntegration
     //changes other attributes (Entra sends role changes as a separate PATCH); sending D would disable an
     //active user. Such a PATCH keeps the user's current Eagle accountState.
     private async Task<string> ResolveAccountStateAsync(
-        Core2EnterpriseUser resource, AppConfig appConfig, CancellationToken cancellationToken)
+        Core2EnterpriseUser resource, AppConfig appConfig, Func<Task<string?>> currentEagleUserJson)
     {
         if (_patchOperationContext is not { IsCaptured: true } context
             || context.IsPatched(nameof(Core2EnterpriseUser.Active)))
@@ -188,7 +208,7 @@ public class EagleSOAPIntegration : SOAPIntegration
             return resource.Active ? "U" : "D";
         }
 
-        var json = await FetchCurrentEagleUserJsonAsync(resource.Identifier, appConfig, cancellationToken)
+        var json = await currentEagleUserJson()
                    ?? throw new InvalidOperationException(
                        "Eagle PATCH without 'active': the current accountState cannot be read (identifier or GET " +
                        $"endpoint missing), and sending one would change the account status. AppId: {appConfig.AppId}");
@@ -231,17 +251,24 @@ public class EagleSOAPIntegration : SOAPIntegration
                || context.IsSet(nameof(Core2EnterpriseUser.Active));
     }
 
-    //Group names currently assigned to the user in Eagle (Extract Service), for a disable without roles.
-    //Returns an empty list (payload keeps no groups, as before) when they cannot be determined.
-    private async Task<IReadOnlyList<string>> GetCurrentEagleGroupNamesAsync(
-        string? identifier, AppConfig appConfig, CancellationToken cancellationToken)
+    //True for a PATCH that does not touch roles: its user is empty apart from the patched attributes, so its
+    //empty roles say nothing about the user's groups.
+    private bool IsPatchWithoutRoles() =>
+        _patchOperationContext is { IsCaptured: true } context
+        && !context.IsPatched(nameof(Core2EnterpriseUser.Roles));
+
+    //Group names currently assigned to the user in Eagle (Extract Service), for an update without roles
+    //(reason: "disable" or "PATCH", used in the log). Returns an empty list (payload keeps no groups, as
+    //before) when they cannot be determined.
+    private static async Task<IReadOnlyList<string>> GetCurrentEagleGroupNamesAsync(
+        string reason, string? identifier, AppConfig appConfig, Func<Task<string?>> currentEagleUserJson)
     {
-        var json = await FetchCurrentEagleUserJsonAsync(identifier, appConfig, cancellationToken);
+        var json = await currentEagleUserJson();
         if (json is null)
         {
             Log.Warning(
-                "Eagle disable without roles: current groups not read (identifier or GET endpoint missing); sending no groups. AppId: {AppId}, userId: {UserId}",
-                appConfig.AppId, identifier ?? "(none)");
+                "Eagle {Reason} without roles: current groups not read (identifier or GET endpoint missing); sending no groups. AppId: {AppId}, userId: {UserId}",
+                reason, appConfig.AppId, identifier ?? "(none)");
             return [];
         }
 
@@ -250,14 +277,14 @@ public class EagleSOAPIntegration : SOAPIntegration
         if (groupNames.Count == 0)
         {
             Log.Warning(
-                "Eagle disable without roles: no current groups found in the Extract Service response; sending no groups. AppId: {AppId}, userId: {UserId}",
-                appConfig.AppId, identifier);
+                "Eagle {Reason} without roles: no current groups found in the Extract Service response; sending no groups. AppId: {AppId}, userId: {UserId}",
+                reason, appConfig.AppId, identifier);
         }
         else
         {
             Log.Information(
-                "Eagle disable without roles: keeping the user's {GroupCount} current Eagle groups. AppId: {AppId}, userId: {UserId}",
-                groupNames.Count, appConfig.AppId, identifier);
+                "Eagle {Reason} without roles: keeping the user's {GroupCount} current Eagle groups. AppId: {AppId}, userId: {UserId}",
+                reason, groupNames.Count, appConfig.AppId, identifier);
         }
 
         return groupNames;

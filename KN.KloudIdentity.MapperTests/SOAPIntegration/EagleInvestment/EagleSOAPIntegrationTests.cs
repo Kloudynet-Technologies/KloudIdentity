@@ -1387,7 +1387,7 @@ public class EagleSOAPIntegrationTests
 
     #endregion
 
-    #region Disable without roles keeps current Eagle groups
+    #region Update without roles keeps current Eagle groups
 
     //REINSERT (update) template with a <groups> repeat unit, as the Eagle CHANGE action step carries.
     private const string ReinsertGroupsTemplate =
@@ -1492,27 +1492,67 @@ public class EagleSOAPIntegrationTests
     }
 
     [Fact]
-    public async Task MapAndPreparePayloadAsync_PatchWithoutActive_IsNotADisable_SoGroupsAreNotKept()
+    public async Task MapAndPreparePayloadAsync_PatchWithoutActiveOrRoles_KeepsCurrentGroupsAndState_WithOneEagleRead()
     {
-        // Active=false here is only the default of the empty PATCH user, not a disable
-        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        // An attribute-only PATCH (pnbidweagleprod, 30–31 Dec 2026): neither active nor roles are patched, so
+        // Active=false and the empty roles are only the empty PATCH user's defaults
+        var handler = ExtractServiceReturning(CurrentGroupsJson(
+            """{"group":[{"groupName":"DEFAULT"},{"groupName":"SUPER_USER_GROUP"}]}"""));
         var sut = CreateSut(handler, patchContext: CapturedPatch("displayName"));
         var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", DisplayName = "Shahida" };
 
         string payload = (string)await sut.MapAndPreparePayloadAsync(
             new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
 
-        Assert.Empty(GroupNamesIn(payload));
-        // Eagle is read once, for the current accountState only
+        Assert.Equal(new[] { "DEFAULT", "SUPER_USER_GROUP" }, GroupNamesIn(payload));
+        Assert.Contains("<accountState>U</accountState>", payload);
+        // One Extract Service read serves both the accountState and the groups
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_EnableWithoutRoles_KeepsCurrentEagleGroups()
+    {
+        // A re-enable (active=true) that does not patch roles must not strip the groups either
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        var sut = CreateSut(handler, patchContext: CapturedPatch("active"));
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = true };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Equal(new[] { "DEFAULT" }, GroupNamesIn(payload));
         Assert.Contains("<accountState>U</accountState>", payload);
         Assert.Single(handler.Requests);
     }
 
     [Fact]
-    public async Task MapAndPreparePayloadAsync_EnableWithoutRoles_DoesNotReadEagle()
+    public async Task MapAndPreparePayloadAsync_PatchRemovingAllRoles_DoesNotKeepCurrentGroups()
     {
+        // Roles are in the PATCH: the empty set comes from Entra, so Eagle is not asked for the old groups
         var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
-        var sut = CreateSut(handler, patchContext: CapturedPatch("active"));
+        var context = new PatchOperationContext();
+        context.Capture(new[]
+        {
+            (PatchOperation2Base)new PatchOperation2Combined(OperationName.Replace, "active"),
+            new PatchOperation2Combined(OperationName.Remove, "roles")
+        });
+        var sut = CreateSut(handler, patchContext: context);
+        var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = true };
+
+        string payload = (string)await sut.MapAndPreparePayloadAsync(
+            new List<AttributeSchema>(), resource, CreateAppConfig(), CreateActionStep(template: ReinsertGroupsTemplate));
+
+        Assert.Empty(GroupNamesIn(payload));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task MapAndPreparePayloadAsync_PutWithoutRoles_ActiveUser_DoesNotReadEagle()
+    {
+        // No captured PATCH (PUT): the resource is the whole user, so an active user without roles is sent as is
+        var handler = ExtractServiceReturning(CurrentGroupsJson("""[{"groupName":"DEFAULT"}]"""));
+        var sut = CreateSut(handler);
         var resource = new Core2EnterpriseUser { Identifier = "SHAHIDA_M", Active = true };
 
         string payload = (string)await sut.MapAndPreparePayloadAsync(
